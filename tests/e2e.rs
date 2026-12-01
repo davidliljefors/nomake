@@ -989,3 +989,492 @@ fn vs_solution_builds_under_parallel_msbuild_without_lock_or_state_corruption() 
     assert!(noop.status.success(), "{}", text(&noop));
     assert!(text(&noop).contains("no work to do"), "{}", text(&noop));
 }
+
+fn write_test_ws(sandbox: &Sandbox, members: &[&str]) {
+    let list = members
+        .iter()
+        .map(|m| format!("\"{m}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    sandbox.write(
+        "ws/nomake.toml",
+        &format!("[workspace]\nmembers = [{list}]\n"),
+    );
+}
+
+fn write_test_pkg(sandbox: &Sandbox, name: &str, extra_toml: &str, src: &str) {
+    sandbox.write(
+        &format!("ws/{name}/nomake.toml"),
+        &format!("[package]\nname = \"{name}\"\ntype = \"test\"\ncxx_standard = 20\n{extra_toml}"),
+    );
+    sandbox.write(&format!("ws/{name}/src/test.cpp"), src);
+}
+
+#[test]
+fn parallel_tests_rendezvous_default_and_bounded_jobs() {
+    let sandbox = Sandbox::new("parallel jobs");
+    write_test_ws(&sandbox, &["b1", "b2", "w1", "w2", "w3", "w4"]);
+
+    for (me, peer) in [("b1", "b2"), ("b2", "b1")] {
+        write_test_pkg(
+            &sandbox,
+            me,
+            "",
+            &format!(
+                r#"#include <nomake/tests.h>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+namespace fs = std::filesystem;
+TEST(rendezvous) {{
+    std::string dir_str;
+    std::getline(std::ifstream("../marker_dir.txt"), dir_str);
+    fs::path dir(dir_str);
+    std::ofstream(dir / "{me}.ready") << "ok\n";
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    bool seen = false;
+    while (std::chrono::steady_clock::now() < deadline) {{
+        if (fs::exists(dir / "{peer}.ready")) {{ seen = true; break; }}
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }}
+    TEST_CHECK(seen);
+}}
+"#
+            ),
+        );
+    }
+
+    for name in ["w1", "w2", "w3", "w4"] {
+        write_test_pkg(
+            &sandbox,
+            name,
+            "",
+            &format!(
+                r#"#include <nomake/tests.h>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+namespace fs = std::filesystem;
+TEST(measure) {{
+    std::string dir_str;
+    std::getline(std::ifstream("../marker_dir.txt"), dir_str);
+    fs::path dir(dir_str);
+    auto marker = dir / "{name}.active";
+    std::ofstream(marker) << "1\n";
+    int max_seen = 0;
+    for (int i = 0; i < 15; ++i) {{
+        int active = 0;
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(dir, ec))
+            if (entry.path().extension() == ".active") ++active;
+        if (active > max_seen) max_seen = active;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }}
+    std::error_code ec;
+    fs::remove(marker, ec);
+    std::ofstream(dir / "{name}.max") << max_seen << "\n";
+    TEST_CHECK(max_seen >= 1);
+}}
+"#
+            ),
+        );
+    }
+
+    let run_with_dir = |tag: &str, args: &[&str]| -> (Output, PathBuf) {
+        let dir = sandbox.root.join(tag);
+        fs::create_dir_all(&dir).unwrap();
+        sandbox.write("ws/marker_dir.txt", dir.to_str().unwrap());
+        (sandbox.nomake("ws", args, None), dir)
+    };
+    let max_active = |dir: &Path| -> usize {
+        ["w1", "w2", "w3", "w4"]
+            .iter()
+            .map(|n| {
+                fs::read_to_string(dir.join(format!("{n}.max")))
+                    .unwrap()
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .max()
+            .unwrap()
+    };
+
+    // 1. Guaranteed parallel rendezvous with `-j 2` (and `-- --filter` forwarding).
+    let (j2, _) = run_with_dir(
+        "barrier_j2",
+        &["test", "-j", "2", "b1", "b2", "--", "--filter", "rendez*"],
+    );
+    if text(&j2).contains("no C++ compiler found") {
+        return;
+    }
+    assert!(j2.status.success(), "{}", text(&j2));
+
+    // 2. Default concurrency (no `-j`) runs in parallel when >= 2 cores are available.
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 2 {
+        let (def, _) = run_with_dir("barrier_default", &["test", "b1", "b2"]);
+        assert!(def.status.success(), "{}", text(&def));
+    }
+
+    // 3. `-j 1` serializes execution; `-j 2` bounds concurrency to 2 across 4 executables.
+    let (serial, d_serial) =
+        run_with_dir("active_j1", &["test", "-j", "1", "w1", "w2", "w3", "w4"]);
+    assert!(serial.status.success(), "{}", text(&serial));
+    assert_eq!(
+        max_active(&d_serial),
+        1,
+        "-j 1 must serialize test executables"
+    );
+
+    let (bound, d_bound) = run_with_dir("active_j2", &["test", "-j", "2", "w1", "w2", "w3", "w4"]);
+    assert!(bound.status.success(), "{}", text(&bound));
+    assert_eq!(max_active(&d_bound), 2, "-j 2 must bound concurrency to 2");
+}
+
+#[test]
+fn parallel_test_report_order_failures_timeouts_verbose_cwd_and_non_interleaved_output() {
+    let sandbox = Sandbox::new("parallel report");
+    write_test_ws(&sandbox, &["a_pass", "b_fail", "c_timeout", "d_pass"]);
+
+    sandbox.write("ws/a_pass/fixture.txt", "cwd-ok");
+    write_test_pkg(
+        &sandbox,
+        "a_pass",
+        "",
+        r#"#include <nomake/tests.h>
+#include <cstdio>
+#include <fstream>
+#include <string>
+TEST(ok) {
+    std::string word;
+    std::ifstream("fixture.txt") >> word;
+    TEST_CHECK(word == "cwd-ok");
+    for (int i = 0; i < 30; ++i) std::printf("a_pass line %02d\n", i);
+}
+"#,
+    );
+    write_test_pkg(
+        &sandbox,
+        "b_fail",
+        "",
+        r#"#include <nomake/tests.h>
+#include <cstdio>
+TEST(broken) {
+    for (int i = 0; i < 30; ++i) std::printf("b_fail line %02d\n", i);
+    std::fflush(stdout);
+    TEST_CHECK(1 == 2);
+}
+"#,
+    );
+    write_test_pkg(
+        &sandbox,
+        "c_timeout",
+        "[test]\ntimeout = 1\n",
+        r#"#include <nomake/tests.h>
+#include <chrono>
+#include <cstdio>
+#include <thread>
+TEST(hang) {
+    std::puts("c_timeout started");
+    std::fflush(stdout);
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+}
+"#,
+    );
+    write_test_pkg(
+        &sandbox,
+        "d_pass",
+        "",
+        r#"#include <nomake/tests.h>
+#include <cstdio>
+TEST(first) {
+    for (int i = 0; i < 30; ++i) std::printf("d_pass line %02d\n", i);
+    TEST_CHECK(true);
+}
+TEST(second) { TEST_CHECK(true); }
+"#,
+    );
+
+    let run = sandbox.nomake("ws", &["test"], None);
+    if text(&run).contains("no C++ compiler found") {
+        return;
+    }
+    assert!(!run.status.success(), "{}", text(&run));
+    let out = text(&run);
+
+    // Redirected output must be plain: no ANSI escapes and no spinner characters.
+    assert!(!out.contains('\x1b'), "unexpected ANSI:\n{out}");
+    assert!(
+        !out.chars().any(|c| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(c)),
+        "unexpected spinner:\n{out}"
+    );
+
+    // Stable workspace order in report rows.
+    let idx_a = out.find("  PASS     a_pass ").expect(&out);
+    let idx_b = out.find("  FAIL     b_fail ").expect(&out);
+    let idx_c = out.find("  TIMEOUT  c_timeout ").expect(&out);
+    let idx_d = out.find("  PASS     d_pass ").expect(&out);
+    assert!(idx_a < idx_b && idx_b < idx_c && idx_c < idx_d, "{out}");
+
+    // Failed and timed-out output blocks appear below the rows; passing output is omitted when !verbose.
+    assert!(!out.contains("---- a_pass output ----"), "{out}");
+    assert!(!out.contains("---- d_pass output ----"), "{out}");
+    let block_start = out.find("---- b_fail output ----\n").expect(&out) + 24;
+    let block_end = out[block_start..].find("\n----").expect(&out) + block_start;
+    let b_lines: Vec<&str> = out[block_start..block_end].lines().collect();
+    assert!(b_lines.len() >= 31, "b_fail block not intact:\n{out}");
+    for (i, line) in b_lines.iter().enumerate().take(30) {
+        assert_eq!(*line, format!("b_fail line {i:02}"));
+    }
+    assert!(
+        out.contains("---- c_timeout output ----\nc_timeout started\n----"),
+        "{out}"
+    );
+    assert!(
+        out.contains("2 passed, 1 failed, 1 timed out (4 test(s))")
+            && out.contains("b_fail, c_timeout"),
+        "{out}"
+    );
+
+    // `-v` includes intact output blocks for passing tests too.
+    let verbose = sandbox.nomake("ws", &["test", "-v", "a_pass", "d_pass"], None);
+    assert!(verbose.status.success(), "{}", text(&verbose));
+    let vout = text(&verbose);
+    assert!(
+        vout.contains("---- a_pass output ----\na_pass line 00"),
+        "{vout}"
+    );
+    assert!(
+        vout.contains("---- d_pass output ----\nd_pass line 00"),
+        "{vout}"
+    );
+    assert!(vout.contains("nomake: 2 test(s) passed in "), "{vout}");
+}
+
+#[test]
+fn parallel_tests_do_not_stall_when_descendant_holds_inherited_pipes() {
+    let sandbox = Sandbox::new("pipe leak");
+    write_test_ws(&sandbox, &["leak_pass", "leak_timeout"]);
+
+    let spawn_holder = r#"#include <nomake/tests.h>
+#include <cstdio>
+#include <cstring>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static void sleep_ms(int ms) { Sleep((DWORD)ms); }
+static void spawn_holder() {
+    char exe[512], cmd[1024];
+    if (!GetModuleFileNameA(NULL, exe, sizeof exe)) return;
+    std::snprintf(cmd, sizeof cmd, "\"%s\" --filter hold_pipe", exe);
+    STARTUPINFOA si{};
+    PROCESS_INFORMATION pi{};
+    si.cb = sizeof si;
+    if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+#else
+#include <unistd.h>
+static void sleep_ms(int ms) { usleep((useconds_t)ms * 1000); }
+static void spawn_holder() {
+    if (fork() == 0) { sleep_ms(3000); _exit(0); }
+}
+#endif
+TEST(hold_pipe) { sleep_ms(3000); }
+"#;
+
+    write_test_pkg(
+        &sandbox,
+        "leak_pass",
+        "[test]\nargs = [\"--filter\", \"main_test\"]\n",
+        &format!(
+            "{spawn_holder}\nTEST(main_test) {{ std::puts(\"leak_pass trailing line\"); std::fflush(stdout); spawn_holder(); TEST_CHECK(1); }}\n"
+        ),
+    );
+    write_test_pkg(
+        &sandbox,
+        "leak_timeout",
+        "[test]\ntimeout = 1\nargs = [\"--filter\", \"main_test\"]\n",
+        &format!(
+            "{spawn_holder}\nTEST(main_test) {{ std::puts(\"leak_timeout marker\"); std::fflush(stdout); spawn_holder(); sleep_ms(3000); }}\n"
+        ),
+    );
+
+    let built = sandbox.nomake("ws", &["build", "leak_pass", "leak_timeout"], None);
+    if text(&built).contains("no C++ compiler found") {
+        return;
+    }
+    assert!(built.status.success(), "{}", text(&built));
+
+    // Redirect nomake's own stdout/stderr to a file so `status()` measures `nomake.exe` exit
+    // directly without Rust's `Command::output()` waiting on handles inherited across 2 hops.
+    let run_to_file = |args: &[&str], log_name: &str| {
+        let log_path = sandbox.root.join(log_name);
+        let out_file = fs::File::create(&log_path).unwrap();
+        let err_file = out_file.try_clone().unwrap();
+        let start = std::time::Instant::now();
+        let status = Command::new(env!("CARGO_BIN_EXE_nomake"))
+            .args(args)
+            .current_dir(sandbox.root.join("ws"))
+            .env("NOMAKE_HOME", sandbox.root.join("home"))
+            .env_remove("CXX")
+            .stdout(out_file)
+            .stderr(err_file)
+            .status()
+            .unwrap();
+        (
+            status,
+            fs::read_to_string(&log_path).unwrap(),
+            start.elapsed(),
+        )
+    };
+
+    let (pass_status, pout, pass_elapsed) =
+        run_to_file(&["test", "-v", "leak_pass"], "leak_pass.log");
+    assert!(pass_status.success(), "{pout}");
+    assert!(
+        pass_elapsed < Duration::from_secs(2),
+        "stalled {pass_elapsed:?}\n{pout}"
+    );
+    assert!(
+        pout.contains("leak_pass trailing line") && pout.contains("1 passed, 0 failed, 0 skipped"),
+        "{pout}"
+    );
+
+    let (to_status, tout, to_elapsed) = run_to_file(&["test", "leak_timeout"], "leak_timeout.log");
+    assert!(!to_status.success(), "{tout}");
+    assert!(
+        to_elapsed < Duration::from_millis(2500),
+        "stalled {to_elapsed:?}\n{tout}"
+    );
+    assert!(
+        tout.contains("TIMEOUT  leak_timeout") && tout.contains("leak_timeout marker"),
+        "{tout}"
+    );
+}
+
+#[test]
+fn test_runtime_dep_builds_before_focused_clean_test_without_linking() {
+    let sandbox = Sandbox::new("test runtime dep");
+    sandbox.write("ws/nomake.toml", "[workspace]\nmembers = [\"suite\"]\n");
+    sandbox.write(
+        "ws/helper/nomake.toml",
+        "[package]\nname = \"helper\"\ntype = \"executable\"\n",
+    );
+    sandbox.write("ws/helper/src/main.cpp", "int main() { return 42; }\n");
+    sandbox.write(
+        "ws/plugin/nomake.toml",
+        "[package]\nname = \"plugin\"\ntype = \"shared\"\n\
+         [build]\npublic_defines = [\"PLUGIN_LINKED_LEAK=1\"]\n",
+    );
+    let plugin_src = if cfg!(windows) {
+        "extern \"C\" __declspec(dllexport) int plugin_value() { return 7; }\n"
+    } else {
+        "extern \"C\" int plugin_value() { return 7; }\n"
+    };
+    sandbox.write("ws/plugin/src/plugin.cpp", plugin_src);
+    sandbox.write(
+        "ws/suite/nomake.toml",
+        "[package]\nname = \"suite\"\ntype = \"test\"\n\
+         [dependencies]\nhelper = { path = \"../helper\" }\nplugin = { path = \"../plugin\" }\n\
+         [test]\nruntime_deps = [\"helper\", \"plugin\"]\n",
+    );
+    // Find sibling `helper` and dynamically load `plugin` without linking either into `suite`.
+    let suite_src = if cfg!(windows) {
+        "#ifdef PLUGIN_LINKED_LEAK\n\
+         #error \"plugin runtime_dep must not leak into suite\"\n\
+         #endif\n\
+         #include <nomake/tests.h>\n\
+         #define WIN32_LEAN_AND_MEAN\n\
+         #include <windows.h>\n\
+         #include <string.h>\n\
+         TEST(runs_helper_and_loads_plugin) {\n\
+             char path[MAX_PATH];\n\
+             DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);\n\
+             TEST_REQUIRE(n > 0);\n\
+             char* sep = strrchr(path, '\\\\');\n\
+             TEST_REQUIRE(sep != NULL);\n\
+             strcpy(sep + 1, \"helper.exe\");\n\
+             STARTUPINFOA si = {}; si.cb = sizeof(si);\n\
+             PROCESS_INFORMATION pi = {};\n\
+             TEST_REQUIRE(CreateProcessA(path, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));\n\
+             WaitForSingleObject(pi.hProcess, 5000);\n\
+             DWORD code = 0;\n\
+             GetExitCodeProcess(pi.hProcess, &code);\n\
+             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);\n\
+             TEST_CHECK(code == 42);\n\
+             strcpy(sep + 1, \"plugin.dll\");\n\
+             HMODULE mod = LoadLibraryA(path);\n\
+             TEST_REQUIRE(mod != NULL);\n\
+             typedef int (*Fn)();\n\
+             Fn fn = (Fn)GetProcAddress(mod, \"plugin_value\");\n\
+             TEST_REQUIRE(fn != NULL);\n\
+             TEST_CHECK(fn() == 7);\n\
+             FreeLibrary(mod);\n\
+         }\n"
+    } else {
+        "#ifdef PLUGIN_LINKED_LEAK\n\
+         #error \"plugin runtime_dep must not leak into suite\"\n\
+         #endif\n\
+         #include <nomake/tests.h>\n\
+         #include <dlfcn.h>\n\
+         #include <sys/wait.h>\n\
+         #include <unistd.h>\n\
+         #include <string.h>\n\
+         TEST(runs_helper_and_loads_plugin) {\n\
+             char path[4096];\n\
+             ssize_t n = readlink(\"/proc/self/exe\", path, sizeof(path) - 1);\n\
+             TEST_REQUIRE(n > 0);\n\
+             path[n] = 0;\n\
+             char* sep = strrchr(path, '/');\n\
+             TEST_REQUIRE(sep != NULL);\n\
+             strcpy(sep + 1, \"helper\");\n\
+             pid_t pid = fork();\n\
+             TEST_REQUIRE(pid >= 0);\n\
+             if (pid == 0) { execl(path, path, (char*)NULL); _exit(127); }\n\
+             int status = 0;\n\
+             TEST_REQUIRE(waitpid(pid, &status, 0) == pid);\n\
+             TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);\n\
+             strcpy(sep + 1, \"libplugin.so\");\n\
+             void* mod = dlopen(path, RTLD_NOW);\n\
+             TEST_REQUIRE(mod != NULL);\n\
+             typedef int (*Fn)();\n\
+             Fn fn = (Fn)dlsym(mod, \"plugin_value\");\n\
+             TEST_REQUIRE(fn != NULL);\n\
+             TEST_CHECK(fn() == 7);\n\
+             dlclose(mod);\n\
+         }\n"
+    };
+    sandbox.write("ws/suite/src/t.cpp", suite_src);
+
+    // Focused `nomake test suite` from a clean build builds `helper` and `plugin` before launching `suite`.
+    let first = sandbox.nomake("ws", &["test", "suite"], None);
+    if text(&first).contains("no C++ compiler found") {
+        return;
+    }
+    assert!(first.status.success(), "{}", text(&first));
+    assert!(
+        text(&first).contains("1 test(s) passed"),
+        "{}",
+        text(&first)
+    );
+
+    // Cleaning `helper` and `plugin` and re-running `nomake test suite` rebuilds both before launch.
+    let cleaned_helper = sandbox.nomake("ws", &["clean", "helper"], None);
+    assert!(cleaned_helper.status.success(), "{}", text(&cleaned_helper));
+    let cleaned_plugin = sandbox.nomake("ws", &["clean", "plugin"], None);
+    assert!(cleaned_plugin.status.success(), "{}", text(&cleaned_plugin));
+    let second = sandbox.nomake("ws", &["test", "suite"], None);
+    assert!(second.status.success(), "{}", text(&second));
+    assert!(
+        text(&second).contains("1 test(s) passed"),
+        "{}",
+        text(&second)
+    );
+}

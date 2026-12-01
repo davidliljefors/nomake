@@ -105,6 +105,9 @@ pub struct TestConfig {
     pub timeout: Option<u64>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Executable dependencies built for the target before running this test, without linking them.
+    #[serde(default)]
+    pub runtime_deps: Vec<String>,
 }
 
 pub const DEFAULT_TEST_TIMEOUT: u64 = 60;
@@ -574,7 +577,11 @@ impl Manifest {
 
     fn check(&self) -> Result<()> {
         self.package.check()?;
-        if !self.package.is_test() && (self.test.timeout.is_some() || !self.test.args.is_empty()) {
+        if !self.package.is_test()
+            && (self.test.timeout.is_some()
+                || !self.test.args.is_empty()
+                || !self.test.runtime_deps.is_empty())
+        {
             bail!("[test] needs type = \"test\"");
         }
         if let Some(source) = &self.source {
@@ -694,6 +701,10 @@ mod tests {
         let plain: Manifest =
             toml::from_str("[package]\nname = \"a\"\n\n[test]\ntimeout = 5\n").unwrap();
         assert!(plain.check().is_err());
+        let plain_rt: Manifest =
+            toml::from_str("[package]\nname = \"a\"\n\n[test]\nruntime_deps = [\"helper\"]\n")
+                .unwrap();
+        assert!(plain_rt.check().is_err());
         let mixed: Manifest =
             toml::from_str("[package]\nname = \"a\"\ntype = [\"static\", \"test\"]\n").unwrap();
         assert!(mixed.check().is_err());

@@ -32,6 +32,8 @@ pub struct Pkg {
     pub reexports: Vec<usize>,
     /// Packages from the root project's dependencies that this package's headers and defines come from, without linking or depending on them.
     pub peers: Vec<usize>,
+    /// Executable dependencies built for the target before running this test, without linking them.
+    pub test_runtime_deps: Vec<usize>,
     pub toolchain: Toolchain,
     pub test_args: Vec<String>,
 }
@@ -100,6 +102,11 @@ impl Workspace {
                     .map(|d| remap[d].unwrap())
                     .collect();
                 pkg.peers = pkg.peers.into_iter().map(|d| remap[d].unwrap()).collect();
+                pkg.test_runtime_deps = pkg
+                    .test_runtime_deps
+                    .into_iter()
+                    .map(|d| remap[d].unwrap())
+                    .collect();
                 new_pkgs.push(pkg);
             }
         }
@@ -529,6 +536,22 @@ impl Loader<'_> {
             }
         }
 
+        let mut test_runtime_deps = Vec::new();
+        for name in &manifest.test.runtime_deps {
+            let Some(&dep) = deps.iter().find(|&&dep| {
+                self.pkgs[dep].name == *name
+                    && matches!(self.pkgs[dep].kind, Kind::Executable | Kind::Shared)
+            }) else {
+                bail!(
+                    "[test] in '{}': runtime_deps '{name}' must be an executable or shared library in [dependencies]",
+                    manifest.package.name
+                );
+            };
+            if !test_runtime_deps.contains(&dep) {
+                test_runtime_deps.push(dep);
+            }
+        }
+
         let kind = manifest.package.kind();
         let idx = self.pkgs.len();
         self.cfgs.push(manifest.sources);
@@ -552,6 +575,7 @@ impl Loader<'_> {
             deps,
             reexports,
             peers,
+            test_runtime_deps,
             toolchain: manifest.toolchain,
             test_args: manifest.test.args,
         });

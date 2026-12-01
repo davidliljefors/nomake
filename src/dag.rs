@@ -227,7 +227,10 @@ fn target_reachable(ws: &Workspace) -> Vec<bool> {
     }
     while let Some(idx) = stack.pop() {
         for &dep in ws.pkgs[idx].deps.iter().chain(&ws.pkgs[idx].peers) {
-            if ws.pkgs[dep].kind == Kind::Executable && !ws.roots.contains(&dep) {
+            if ws.pkgs[dep].kind == Kind::Executable
+                && !ws.roots.contains(&dep)
+                && !ws.pkgs[idx].test_runtime_deps.contains(&dep)
+            {
                 continue;
             }
             if !reachable[dep] {
@@ -240,13 +243,13 @@ fn target_reachable(ws: &Workspace) -> Vec<bool> {
 }
 
 /// Packages linked into `pkg_idx`. A shared library carries its own dependencies, so the search stops there;
-/// a program dependency (such as a tool) is never linked.
+/// a program or `[test] runtime_deps` dependency is never linked.
 fn closure(ws: &Workspace, pkg_idx: usize) -> Vec<usize> {
     let mut seen = BTreeSet::new();
     let mut stack = vec![pkg_idx];
     while let Some(current) = stack.pop() {
         for &dep in &ws.pkgs[current].deps {
-            if ws.pkgs[dep].kind.is_program() {
+            if ws.pkgs[dep].kind.is_program() || ws.pkgs[current].test_runtime_deps.contains(&dep) {
                 continue;
             }
             if seen.insert(dep) && ws.pkgs[dep].kind != Kind::Shared {
@@ -260,7 +263,12 @@ fn closure(ws: &Workspace, pkg_idx: usize) -> Vec<usize> {
 /// Packages whose headers and defines `pkg_idx` sees: its direct dependencies and peers plus whatever those re-export.
 fn visible(ws: &Workspace, pkg_idx: usize) -> Vec<usize> {
     let mut seen = BTreeSet::new();
-    let mut stack: Vec<usize> = ws.pkgs[pkg_idx].deps.clone();
+    let mut stack: Vec<usize> = ws.pkgs[pkg_idx]
+        .deps
+        .iter()
+        .copied()
+        .filter(|dep| !ws.pkgs[pkg_idx].test_runtime_deps.contains(dep))
+        .collect();
     stack.extend(&ws.pkgs[pkg_idx].peers);
     while let Some(current) = stack.pop() {
         if seen.insert(current) {
@@ -1242,6 +1250,113 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("cannot run on the host"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cross_target_keeps_test_runtime_deps_on_target_and_generators_on_host() {
+        let root = std::env::temp_dir().join(format!("nomake_rt_dep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["gen", "helper", "plugin", "suite/data"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(
+            root.join("gen/nomake.toml"),
+            "[package]\nname = \"gen\"\ntype = \"executable\"\n[sources]\nfiles = [\"main.cpp\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("gen/main.cpp"), "").unwrap();
+        fs::write(
+            root.join("helper/nomake.toml"),
+            "[package]\nname = \"helper\"\ntype = \"executable\"\n[sources]\nfiles = [\"main.cpp\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("helper/main.cpp"), "").unwrap();
+        fs::write(
+            root.join("plugin/nomake.toml"),
+            "[package]\nname = \"plugin\"\ntype = \"shared\"\n[sources]\nfiles = [\"plugin.cpp\"]\n\
+             [build]\npublic_defines = [\"PLUGIN_LEAK=1\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("plugin/plugin.cpp"), "").unwrap();
+        fs::write(
+            root.join("suite/nomake.toml"),
+            "[package]\nname = \"suite\"\ntype = \"test\"\n[sources]\nfiles = [\"test.cpp\"]\n\
+             [dependencies]\ngen = { path = \"../gen\" }\nhelper = { path = \"../helper\" }\n\
+             [[generate]]\ntool = \"gen\"\ninputs = [\"data/*.x\"]\noutputs = [\"{stem}.gen.cpp\"]\n\
+             [test]\nruntime_deps = [\"helper\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("suite/test.cpp"), "").unwrap();
+        fs::write(root.join("suite/data/a.x"), "").unwrap();
+
+        let ws = crate::scanner::load(&root.join("suite"), Os::Emscripten).unwrap();
+        let tools = tool_roots(&ws);
+        assert_eq!(tools, vec![crate::util::absolute(&root.join("gen"))]);
+        let host_ws = crate::scanner::load_host_tools(&root, &tools).unwrap();
+        let host_tc = Toolchain::for_tests(Family::Clang);
+        let wasm_tc = Toolchain::for_tests(Family::Emscripten);
+        let graph = build_with_host(
+            &ws,
+            &wasm_tc,
+            Some((&host_ws, &host_tc)),
+            false,
+            &root,
+            &root.join("build"),
+        )
+        .unwrap();
+
+        assert!(graph.nodes.iter().any(|n| n.desc == "LINK [host] gen"));
+        assert!(!graph.nodes.iter().any(|n| n.desc == "LINK gen"));
+        assert!(graph.nodes.iter().any(|n| n.desc == "LINK helper"));
+        assert!(!graph.nodes.iter().any(|n| n.desc == "LINK [host] helper"));
+
+        let suite_link = graph.nodes.iter().find(|n| n.desc == "LINK suite").unwrap();
+        assert!(suite_link
+            .inputs
+            .iter()
+            .all(|input| input.file_stem().and_then(|s| s.to_str()) != Some("helper")));
+
+        // On native targets, a shared-library runtime_dep is built without being linked or leaking defines.
+        fs::write(
+            root.join("suite/nomake.toml"),
+            "[package]\nname = \"suite\"\ntype = \"test\"\n[sources]\nfiles = [\"test.cpp\"]\n\
+             [dependencies]\nhelper = { path = \"../helper\" }\nplugin = { path = \"../plugin\" }\n\
+             [test]\nruntime_deps = [\"helper\", \"plugin\"]\n",
+        )
+        .unwrap();
+        let native_ws = crate::scanner::load(&root.join("suite"), Os::host()).unwrap();
+        let native_graph = build(&native_ws, &host_tc, false, &root, &root.join("build")).unwrap();
+        assert!(native_graph.nodes.iter().any(|n| n.desc == "LINK helper"));
+        assert!(native_graph.nodes.iter().any(|n| n.desc == "LINK plugin"));
+        let native_suite_link = native_graph
+            .nodes
+            .iter()
+            .find(|n| n.desc == "LINK suite")
+            .unwrap();
+        assert!(native_suite_link.inputs.iter().all(|input| {
+            let name = input.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            !name.contains("helper") && !name.contains("plugin")
+        }));
+        let suite_idx = native_ws
+            .pkgs
+            .iter()
+            .position(|p| p.name == "suite")
+            .unwrap();
+        let (_, suite_defines) = compile_scope(&native_ws, suite_idx, &root.join("gen"));
+        assert!(!suite_defines.iter().any(|d| d.contains("PLUGIN_LEAK")));
+
+        // A static library runtime_dep is rejected clearly.
+        fs::write(
+            root.join("helper/nomake.toml"),
+            "[package]\nname = \"helper\"\ntype = \"static\"\n[sources]\nfiles = [\"main.cpp\"]\n",
+        )
+        .unwrap();
+        let err = crate::scanner::load(&root.join("suite"), Os::host())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("runtime_deps 'helper' must be an executable or shared library"));
         fs::remove_dir_all(root).unwrap();
     }
 
