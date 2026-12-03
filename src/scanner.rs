@@ -1,11 +1,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
 use crate::config::{Dependency, Kind, Manifest, Os, Sources, Toolchain};
 use crate::registry;
+use crate::track;
 use crate::util::{absolute, glob, matches, rel_str};
 use crate::Result;
 
@@ -135,7 +135,7 @@ pub fn load_project(
     os: Os,
 ) -> Result<Workspace> {
     for root in all_roots {
-        if root != lock_dir && root.join("nomake.lock").is_file() {
+        if root != lock_dir && track::is_file(&root.join("nomake.lock")) {
             eprintln!(
                 "nomake: warning: ignoring {} (workspace lockfile is {})",
                 root.join("nomake.lock").display(),
@@ -310,7 +310,7 @@ fn read_manifests(
         let read = level
             .into_par_iter()
             .map(|(dir, file)| -> Result<(PathBuf, Manifest)> {
-                if !file.is_file() {
+                if !track::is_file(&file) {
                     bail!(
                         "{} not found (run `nomake init` in {})",
                         file.display(),
@@ -512,7 +512,7 @@ impl Loader<'_> {
             names
                 .iter()
                 .map(|name| dir.join(name))
-                .filter(|path| path.is_dir())
+                .filter(|path| track::is_dir(path))
                 .collect()
         };
         let resolve = |paths: &[String]| -> Vec<PathBuf> {
@@ -606,7 +606,7 @@ pub fn is_header(path: &Path) -> bool {
 
 /// Headers in `dir`, and in its subfolders when `recursive`.
 pub fn collect_headers(dir: &Path, recursive: bool, out: &mut BTreeSet<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = track::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -649,7 +649,7 @@ pub fn collect_sources(root: &Path, cfg: &crate::config::Sources) -> Vec<PathBuf
 }
 
 fn walk(root: &Path, dir: &Path, exclude: &[String], out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = track::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -673,6 +673,7 @@ fn walk(root: &Path, dir: &Path, exclude: &[String], out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn write(root: &Path, file: &str, text: &str) {
         let path = root.join(file);

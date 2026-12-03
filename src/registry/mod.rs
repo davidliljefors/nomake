@@ -127,7 +127,7 @@ impl Resolver {
     pub fn fetch_for_paths(&mut self, level: &[(PathBuf, PathBuf)]) -> Result<()> {
         let missing: Vec<&Path> = level
             .iter()
-            .filter_map(|(_, file)| (!file.is_file()).then_some(file.as_path()))
+            .filter_map(|(_, file)| (!crate::track::is_file(file)).then_some(file.as_path()))
             .collect();
         if missing.is_empty() || self.jobs.is_empty() {
             return Ok(());
@@ -145,7 +145,11 @@ impl Resolver {
         if needed.is_empty() {
             return Ok(());
         }
-        fetch::fetch_all(&needed)
+        fetch::fetch_all(&needed)?;
+        for file in missing {
+            crate::track::refresh(file);
+        }
+        Ok(())
     }
 
     /// Fetches queued packages whose destination directory is in `dirs`.

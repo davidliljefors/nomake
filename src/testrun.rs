@@ -879,7 +879,7 @@ mod tests {
         let missing = dir.join("definitely_nonexistent_nomake_test_binary_12345");
         let unsupported = Launch::Unsupported {
             artifact: PathBuf::from("app.html"),
-            reason: "single-file html",
+            reason: "single-file html".into(),
         };
         let missing_launch = Launch::Native(missing.clone());
         let (ok_launch, ok_args): (Launch, Vec<String>) = if cfg!(windows) {

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+use crate::track;
 
 /// SipHash costs more than the lookups it guards when a build touches tens of thousands of paths.
 pub type Map<K, V> = HashMap<K, V, xxhash_rust::xxh3::Xxh3DefaultBuilder>;
@@ -101,14 +102,14 @@ pub fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
 
 fn expand(dir: &Path, comps: &[&str], out: &mut Vec<PathBuf>) {
     let Some((first, rest)) = comps.split_first() else {
-        if dir.is_file() {
+        if track::is_file(dir) {
             out.push(dir.to_path_buf());
         }
         return;
     };
     if *first == "**" {
         expand(dir, rest, out);
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = track::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
@@ -119,7 +120,7 @@ fn expand(dir: &Path, comps: &[&str], out: &mut Vec<PathBuf>) {
             }
         }
     } else if first.contains(['*', '?']) {
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = track::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {

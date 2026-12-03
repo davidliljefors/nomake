@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Crt, Generate, Kind};
 use crate::scanner::{Pkg, Workspace};
@@ -11,7 +12,11 @@ use crate::toolchain::{CompileSpec, Family, Launch, LinkSpec, Pch, Toolchain};
 use crate::util::{self, rel_str};
 use crate::Result;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+mod cache;
+
+pub use cache::GraphFile;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeKind {
     Generate,
     Compile,
@@ -19,6 +24,7 @@ pub enum NodeKind {
     Link,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub enum DepStyle {
     None,
     /// Makefile-style depfile written by `-MMD -MF`.
@@ -27,6 +33,7 @@ pub enum DepStyle {
     Msvc,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Edge {
     pub node: usize,
     /// Must finish first, but does not by itself make this node dirty.
@@ -81,6 +88,7 @@ pub enum Args {
     Compile { cfg: Arc<CompileCfg>, is_c: bool },
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ToolEnv {
     pub vars: Vec<(String, String)>,
     pub sys_includes: Vec<String>,
@@ -170,7 +178,7 @@ impl Header {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
     pub pkg_dir: PathBuf,
     pub artifact: PathBuf,
@@ -545,8 +553,9 @@ pub(crate) fn write_test_support(gen_dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     for (name, text) in [("tests.h", TESTS_H), ("runner.c", TEST_RUNNER_C)] {
         let path = dir.join(name);
-        if std::fs::read_to_string(&path).map_or(true, |old| old != text) {
+        if crate::track::read_to_string(&path).map_or(true, |old| old != text) {
             std::fs::write(&path, text)?;
+            crate::track::refresh(&path);
         }
     }
     Ok(util::absolute(&dir.join("runner.c")))
@@ -659,20 +668,26 @@ pub fn build_with_host(
         })
         .collect::<Result<_>>()?;
 
-    let mut dependents = vec![Vec::new(); acc.nodes.len()];
-    for (idx, node) in acc.nodes.iter().enumerate() {
-        for edge in &node.deps {
-            debug_assert!(edge.node < idx);
-            dependents[edge.node].push(idx);
-        }
-    }
     Ok(Graph {
+        dependents: dependents_of(&acc.nodes).expect("graph edges point to earlier nodes"),
         nodes: acc.nodes,
         headers: acc.headers,
-        dependents,
         root_dir: root_dir.to_path_buf(),
         targets,
     })
+}
+
+fn dependents_of(nodes: &[Node]) -> Option<Vec<Vec<usize>>> {
+    let mut dependents = vec![Vec::new(); nodes.len()];
+    for (idx, node) in nodes.iter().enumerate() {
+        for edge in &node.deps {
+            if edge.node >= idx {
+                return None;
+            }
+            dependents.get_mut(edge.node)?.push(idx);
+        }
+    }
+    Some(dependents)
 }
 
 fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
@@ -747,7 +762,7 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                 if tc.family == Family::Gcc {
                     bail!("package '{}': pch is not supported with g++ yet", pkg.name);
                 }
-                if !header.is_file() {
+                if !crate::track::is_file(header) {
                     bail!(
                         "package '{}': pch header {} not found",
                         pkg.name,
@@ -787,7 +802,10 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
         for dir in pkg.include_public.iter().chain(&pkg.include_private) {
             crate::scanner::collect_headers(dir, true, &mut found);
         }
-        for dir in sources.iter().filter_map(|(src, _)| src.parent()) {
+        for dir in sources
+            .iter()
+            .filter_map(|(src, producer)| producer.is_none().then(|| src.parent()).flatten())
+        {
             crate::scanner::collect_headers(dir, false, &mut found);
         }
         found.extend(
@@ -819,9 +837,10 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                 // cl can only create a PCH while compiling a source file, so a stub includes the header.
                 let stub = pch_dir.join(format!("{name}.cpp"));
                 let text = format!("#include \"{name}\"\n");
-                if std::fs::read_to_string(&stub).map_or(true, |old| old != text) {
+                if crate::track::read_to_string(&stub).map_or(true, |old| old != text) {
                     std::fs::create_dir_all(pch_dir)?;
                     std::fs::write(&stub, text)?;
+                    crate::track::refresh(&stub);
                 }
                 let obj = pch_dir.join(format!("{name}.obj"));
                 (stub, obj.clone(), vec![file.clone(), obj], DepStyle::Msvc)

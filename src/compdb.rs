@@ -14,7 +14,7 @@ fn json(text: &str) -> String {
 }
 
 /// Everything the file depends on; node hashes already cover each compile command line.
-fn fingerprint(graph: &Graph) -> u64 {
+pub fn fingerprint(graph: &Graph) -> u64 {
     let mut bytes = Vec::new();
     for node in graph
         .nodes
@@ -77,12 +77,16 @@ pub fn generate(graph: &Graph, stamp: &Path) -> Result<usize> {
     Ok(entries.len())
 }
 
+pub fn stamp_matches(stamp: &Path, fp: u64) -> bool {
+    fs::read_to_string(stamp).ok().as_deref() == Some(fp.to_string().as_str())
+}
+
 /// Keeps an existing database current; projects that never generated one are left alone.
 pub fn refresh(graph: &Graph, stamp: &Path) -> Result<()> {
     if !graph.root_dir.join(FILE).is_file() {
         return Ok(());
     }
-    if fs::read_to_string(stamp).ok().as_deref() != Some(fingerprint(graph).to_string().as_str()) {
+    if !stamp_matches(stamp, fingerprint(graph)) {
         generate(graph, stamp)?;
     }
     Ok(())

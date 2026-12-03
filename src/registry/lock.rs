@@ -33,7 +33,7 @@ pub struct Lock {
 impl Lock {
     pub fn load(root: &Path) -> Result<Lock> {
         let file = root.join("nomake.lock");
-        let before = match fs::read_to_string(&file) {
+        let before = match crate::track::read_to_string(&file) {
             Ok(text) => {
                 toml::from_str::<LockFile>(&text)
                     .map_err(|e| format!("{}: {e}", file.display()))?
@@ -82,6 +82,7 @@ impl Lock {
         if self.used.is_empty() {
             if self.file.is_file() {
                 fs::remove_file(&self.file)?;
+                crate::track::refresh(&self.file);
             }
             return Ok(());
         }
@@ -100,6 +101,7 @@ impl Lock {
         if dependency != self.before {
             let text = toml::to_string(&LockFile { dependency }).map_err(|e| e.to_string())?;
             fs::write(&self.file, text)?;
+            crate::track::refresh(&self.file);
         }
         Ok(())
     }

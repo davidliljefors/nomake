@@ -42,7 +42,7 @@ pub fn provision() -> Result<Vec<(String, String)>> {
         _ => crate::registry::cache_dir()?.join("emsdk"),
     };
     let marker = dir.join(".nomake_env");
-    if let Ok(text) = fs::read_to_string(&marker) {
+    if let Ok(text) = crate::track::read_to_string(&marker) {
         let env: Vec<(String, String)> = text
             .lines()
             .filter_map(|line| line.split_once('='))
@@ -83,6 +83,7 @@ pub fn provision() -> Result<Vec<(String, String)>> {
             .map(|(key, value)| format!("{key}={value}\n"))
             .collect::<String>(),
     )?;
+    crate::track::refresh(&marker);
     Ok(env)
 }
 
@@ -194,9 +195,10 @@ pub fn push_default_shell(
         return Ok(());
     }
     let path = out_dir.join("shell.html");
-    if fs::read_to_string(&path).ok().as_deref() != Some(DEFAULT_SHELL) {
+    if crate::track::read_to_string(&path).ok().as_deref() != Some(DEFAULT_SHELL) {
         fs::create_dir_all(out_dir)?;
         fs::write(&path, DEFAULT_SHELL)?;
+        crate::track::refresh(&path);
     }
     flags.push("--shell-file".into());
     flags.push(rebase_path(&path.to_string_lossy(), root_dir, root_dir));
@@ -237,7 +239,7 @@ pub fn launch(kind: Kind, out: &Path, link_flags: &[String]) -> Option<Launch> {
         Kind::Test => Some(Launch::Node(out.to_path_buf())),
         Kind::Executable if single_file(link_flags) => Some(Launch::Unsupported {
             artifact: out.to_path_buf(),
-            reason: "single-file HTML builds must be served over HTTP",
+            reason: "single-file HTML builds must be served over HTTP".into(),
         }),
         Kind::Executable => Some(Launch::Node(out.with_extension("js"))),
         Kind::Static | Kind::Shared => None,
@@ -319,9 +321,9 @@ pub fn rebase_link_flags(flags: &[String], pkg_dir: &Path, root_dir: &Path) -> V
 
 /// `path` itself, or every file and directory under it when it is a directory.
 fn collect_files(path: &Path, into: &mut Vec<PathBuf>) {
-    if path.is_dir() {
+    if crate::track::is_dir(path) {
         into.push(path.to_path_buf());
-        let mut entries: Vec<PathBuf> = fs::read_dir(path)
+        let mut entries: Vec<PathBuf> = crate::track::read_dir(path)
             .into_iter()
             .flatten()
             .flatten()

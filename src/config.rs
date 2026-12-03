@@ -1,6 +1,5 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use crate::Result;
@@ -169,7 +168,7 @@ pub struct TargetDependency {
 const TARGET_NAMES: [&str; 5] = ["windows", "macos", "linux", "unix", "emscripten"];
 
 /// The operating system (or runtime) the build targets; it picks the `[target.<os>]` tables.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(clippy::enum_variant_names)]
 pub enum Os {
     Windows,
@@ -302,7 +301,7 @@ pub struct Include {
     pub private: Vec<String>,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Crt {
     #[default]
@@ -449,7 +448,7 @@ impl Generate {
 
 impl Manifest {
     pub fn load(path: &Path) -> Result<Manifest> {
-        let text = fs::read_to_string(path)?;
+        let text = crate::track::read_to_string(path)?;
         let manifest: Manifest =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         manifest

@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{self, Crt, Kind, Os};
 use crate::Result;
 
@@ -12,14 +14,11 @@ mod flags;
 use flags::*;
 
 /// How a built target is executed by `nomake run` or `nomake test`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Launch {
     Native(PathBuf),
     Node(PathBuf),
-    Unsupported {
-        artifact: PathBuf,
-        reason: &'static str,
-    },
+    Unsupported { artifact: PathBuf, reason: String },
 }
 
 impl Launch {
@@ -38,7 +37,7 @@ impl Launch {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Family {
     Gcc,
     Clang,
@@ -129,13 +128,13 @@ impl Arch {
 }
 
 /// The real linker, run without the compiler driver; the driver only adds start-up cost and paths we can capture once.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Linker {
     pub program: PathBuf,
     prefix: Vec<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Toolchain {
     pub family: Family,
     pub os: Os,
@@ -215,12 +214,12 @@ fn family_of(cxx: &str) -> Family {
 pub(super) fn which(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     let direct = Path::new(name);
     if direct.components().count() > 1 {
-        return direct.is_file().then(|| direct.to_path_buf());
+        return crate::track::is_file(direct).then(|| direct.to_path_buf());
     }
     for dir in std::env::split_paths(path_var) {
         for ext in ["", ".exe", ".bat"] {
             let candidate = dir.join(format!("{name}{ext}"));
-            if candidate.is_file() {
+            if crate::track::is_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -278,7 +277,7 @@ fn vcvars_env(_arch: Arch) -> Result<Vec<(String, String)>> {
 /// vcvarsall takes seconds, so the variables it changes are cached until an include or lib directory they name disappears.
 fn cached_vcvars(arch: Arch, cache: &Path) -> Result<Vec<(String, String)>> {
     let file = cache.join(format!(".nomake_vcvars_{}", arch.name()));
-    if let Ok(text) = fs::read_to_string(&file) {
+    if let Ok(text) = crate::track::read_to_string(&file) {
         let env: Vec<(String, String)> = text
             .lines()
             .filter_map(|line| line.split_once('='))
@@ -291,7 +290,7 @@ fn cached_vcvars(arch: Arch, cache: &Path) -> Result<Vec<(String, String)>> {
             })
             .flat_map(|(_, value)| value.split(';'))
             .filter(|dir| !dir.is_empty())
-            .all(|dir| Path::new(dir).is_dir());
+            .all(|dir| crate::track::is_dir(Path::new(dir)));
         if dirs_exist {
             return Ok(env);
         }
@@ -305,6 +304,7 @@ fn cached_vcvars(arch: Arch, cache: &Path) -> Result<Vec<(String, String)>> {
             .map(|(key, value)| format!("{key}={value}\n"))
             .collect::<String>(),
     )?;
+    crate::track::refresh(&file);
     Ok(env)
 }
 
@@ -353,14 +353,14 @@ fn driver_linker(
         cxx.file_stem().unwrap().to_string_lossy(),
         arch.name()
     ));
-    if let Ok(text) = fs::read_to_string(&file) {
+    if let Ok(text) = crate::track::read_to_string(&file) {
         let mut lines = text.lines();
         if lines.next() == Some(key.as_str()) {
             let words: Vec<String> = lines.map(String::from).collect();
             if words
                 .iter()
                 .filter_map(|word| word.strip_prefix("-libpath:"))
-                .all(|dir| Path::new(dir).is_dir())
+                .all(|dir| crate::track::is_dir(Path::new(dir)))
             {
                 return Ok(Linker {
                     program: PathBuf::from(&words[0]),
@@ -391,6 +391,7 @@ fn driver_linker(
         .filter(|word| !word.starts_with("-out:") && word != "probe.o")
         .collect();
     fs::write(&file, format!("{key}\n{}\n", words.join("\n")))?;
+    crate::track::refresh(&file);
     Ok(Linker {
         program: PathBuf::from(&words[0]),
         prefix: words[1..].to_vec(),
@@ -518,6 +519,11 @@ impl Toolchain {
                 }
                 _ => None,
             };
+            crate::track::note(&cxx);
+            crate::track::note(&ar);
+            if let Some(linker) = &linker {
+                crate::track::note(&linker.program);
+            }
             return Ok(Toolchain {
                 family,
                 os,

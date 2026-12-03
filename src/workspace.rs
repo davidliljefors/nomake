@@ -42,7 +42,7 @@ pub struct Project {
 }
 
 fn parse_file(path: &Path, os: Os) -> Result<Parsed> {
-    let text = fs::read_to_string(path)?;
+    let text = crate::track::read_to_string(path)?;
     let table: toml::Table =
         toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     if table.contains_key("package") {

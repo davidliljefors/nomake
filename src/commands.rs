@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -6,10 +7,13 @@ use crate::compdb;
 use crate::config::Kind;
 use crate::dag::{self, Graph, Target};
 use crate::executor;
+use crate::plan_cache::{self, Plan};
 use crate::scanner;
 use crate::state::State;
 use crate::testrun::{self, Test};
 use crate::toolchain::{Arch, Toolchain};
+use crate::track;
+use crate::util;
 use crate::workspace::{self, Member, Project};
 use crate::Result;
 
@@ -102,16 +106,17 @@ fn refresh_compdb_if_present(
     full_graph: Option<&Graph>,
     arch: Arch,
     release: bool,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     if !project.root_dir.join("compile_commands.json").is_file() {
-        return Ok(());
+        return Ok(None);
     }
     let stamp = compdb_stamp(&project.root_dir);
     if let Some(graph) = full_graph {
-        return compdb::refresh(graph, &stamp);
+        compdb::refresh(graph, &stamp)?;
+        return Ok(Some(compdb::fingerprint(graph)));
     }
     if all_roots.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let full_ws = scanner::load_project(
         &project.root_dir,
@@ -122,39 +127,70 @@ fn refresh_compdb_if_present(
         arch.os(),
     )?;
     let (_, graph) = plan_ws(project, &full_ws, arch, release)?;
-    compdb::refresh(&graph, &stamp)
+    compdb::refresh(&graph, &stamp)?;
+    Ok(Some(compdb::fingerprint(&graph)))
+}
+
+fn open_state(dir: &Path) -> Result<State> {
+    fs::create_dir_all(dir)?;
+    State::open(&dir.join(".nomake_state"))
+}
+
+/// Everything a plan depends on besides the files `track` watches.
+fn plan_key(
+    project: &Project,
+    all_roots: &[PathBuf],
+    active_roots: &[PathBuf],
+    opts: &BuildOpts,
+) -> u64 {
+    let mut bytes = Vec::new();
+    let mut put = |text: &OsStr| {
+        bytes.extend(text.as_encoded_bytes());
+        bytes.push(0);
+    };
+    let exe = std::env::current_exe().and_then(|exe| fs::metadata(exe)?.modified());
+    put(OsStr::new(&format!("{}{exe:?}", env!("CARGO_PKG_VERSION"))));
+    put(OsStr::new(opts.arch.name()));
+    put(OsStr::new(&format!(
+        "{}{}",
+        opts.release, project.has_root_package
+    )));
+    put(project.root_dir.as_os_str());
+    for dir in all_roots {
+        put(dir.as_os_str());
+    }
+    put(OsStr::new("active"));
+    for dir in active_roots {
+        put(dir.as_os_str());
+    }
+    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    vars.sort();
+    for (name, value) in &vars {
+        put(name);
+        put(value);
+    }
+    util::hash(&bytes)
 }
 
 fn execute_ws(
     project: &Project,
-    all_roots: &[PathBuf],
     ws: scanner::Workspace,
     active_is_full: bool,
     opts: &BuildOpts,
     start: Instant,
-    _lock: File,
+    state: State,
+    key: Option<u64>,
 ) -> Result<Built> {
     let dir = out_dir(&project.root_dir, opts.arch, opts.release);
-    let (planned, state) = rayon::join(
-        || plan_ws(project, &ws, opts.arch, opts.release),
-        || -> Result<State> {
-            fs::create_dir_all(&dir)?;
-            State::open(&dir.join(".nomake_state"))
-        },
-    );
-    let (tc, graph) = planned?;
-    let state = state?;
-    refresh_compdb_if_present(
+    let (tc, graph) = plan_ws(project, &ws, opts.arch, opts.release)?;
+    let compdb = refresh_compdb_if_present(
         project,
-        all_roots,
+        &project.member_dirs(),
         active_is_full.then_some(&graph),
         opts.arch,
         opts.release,
     )?;
 
-    let jobs = opts
-        .jobs
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| count.get()));
     let root = ws.root();
     let title = if ws.roots.len() > 1 {
         format!(
@@ -169,13 +205,31 @@ fn execute_ws(
     } else {
         format!("{} v{}", root.name, root.version)
     };
+    let plan = Plan {
+        title,
+        compiler: tc.cxx.file_name().unwrap().to_string_lossy().into_owned(),
+        graph,
+        compdb,
+    };
+    if let Some(key) = key {
+        plan_cache::save(&dir, key, &track::finish(), &plan);
+    }
+    std::thread::spawn(move || drop(ws));
+    run_plan(plan, state, opts, start)
+}
+
+fn run_plan(plan: Plan, state: State, opts: &BuildOpts, start: Instant) -> Result<Built> {
+    let jobs = opts
+        .jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| count.get()));
     println!(
-        "nomake: {title} [{} {}] with {}",
+        "nomake: {} [{} {}] with {}",
+        plan.title,
         opts.arch.name(),
         profile(opts.release),
-        tc.cxx.file_name().unwrap().to_string_lossy()
+        plan.compiler
     );
-    let summary = executor::run(&graph, &state, jobs, opts.verbose, opts.debug)?;
+    let summary = executor::run(&plan.graph, &state, jobs, opts.verbose, opts.debug)?;
     if !summary.ok {
         eprintln!("nomake: build failed");
     } else if summary.ran == 0 {
@@ -187,10 +241,10 @@ fn execute_ws(
             start.elapsed()
         );
     }
-    let targets = graph.targets.clone();
-    // Flush and close `.nomake_state` before `_lock` drops at return.
+    let targets = plan.graph.targets.clone();
+    // Flush and close `.nomake_state` before the caller's build lock drops.
     drop(state);
-    std::thread::spawn(move || drop((graph, ws)));
+    std::thread::spawn(move || drop(plan));
     Ok(Built {
         ok: summary.ok,
         targets,
@@ -199,9 +253,28 @@ fn execute_ws(
 
 pub fn build_roots(project: &Project, active_roots: &[PathBuf], opts: &BuildOpts) -> Result<Built> {
     let start = Instant::now();
-    let lock = lock_build(&project.root_dir)?;
+    let _lock = lock_build(&project.root_dir)?;
     let all_roots = project.member_dirs();
     let active_is_full = active_roots == all_roots.as_slice();
+    let dir = out_dir(&project.root_dir, opts.arch, opts.release);
+    let key = plan_key(project, &all_roots, active_roots, opts);
+    let (saved, state) = rayon::join(|| plan_cache::load(&dir, key), || open_state(&dir));
+    let state = state?;
+    if let Some(plan) = saved {
+        let compdb = project.root_dir.join("compile_commands.json");
+        let stamp = compdb_stamp(&project.root_dir);
+        let current = !compdb.is_file()
+            || plan
+                .compdb
+                .is_some_and(|fp| compdb::stamp_matches(&stamp, fp));
+        if current {
+            return run_plan(plan, state, opts, start);
+        }
+        if active_is_full {
+            compdb::refresh(&plan.graph, &stamp)?;
+            return run_plan(plan, state, opts, start);
+        }
+    }
     let ws = scanner::load_project(
         &project.root_dir,
         &all_roots,
@@ -210,7 +283,7 @@ pub fn build_roots(project: &Project, active_roots: &[PathBuf], opts: &BuildOpts
         None,
         opts.arch.os(),
     )?;
-    execute_ws(project, &all_roots, ws, active_is_full, opts, start, lock)
+    execute_ws(project, ws, active_is_full, opts, start, state, Some(key))
 }
 
 pub fn build(
@@ -232,7 +305,8 @@ pub fn build(
             Err(member_err) => {
                 // Allow targeting a non-member dependency (e.g. VS right-click -> Build on a `deps/` project).
                 let start = Instant::now();
-                let lock = lock_build(&project.root_dir)?;
+                let _lock = lock_build(&project.root_dir)?;
+                let state = open_state(&out_dir(&project.root_dir, opts.arch, opts.release))?;
                 let all_roots = project.member_dirs();
                 let mut ws = scanner::load_project(
                     &project.root_dir,
@@ -269,7 +343,7 @@ pub fn build(
                     .map(|idx| ws.pkgs[idx].root.clone())
                     .collect();
                 ws.retain_roots(&chosen);
-                return execute_ws(project, &all_roots, ws, false, opts, start, lock);
+                return execute_ws(project, ws, false, opts, start, state, None);
             }
         }
     }

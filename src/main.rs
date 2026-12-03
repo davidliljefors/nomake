@@ -8,11 +8,13 @@ mod config;
 mod dag;
 mod executor;
 mod init;
+mod plan_cache;
 mod registry;
 mod scanner;
 mod state;
 mod testrun;
 mod toolchain;
+mod track;
 mod util;
 mod vs;
 mod workspace;
@@ -185,6 +187,7 @@ fn real_main() -> Result<i32> {
 
     let here = util::absolute(std::path::Path::new("."));
     let target_os = args.archs.first().map_or(Os::host(), |arch| arch.os());
+    track::start();
     let project = workspace::Project::discover(&here, target_os)?;
 
     let mut selectors = args.packages.clone();
