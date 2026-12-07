@@ -20,6 +20,7 @@ pub use cache::GraphFile;
 pub enum NodeKind {
     Generate,
     Compile,
+    Resource,
     Archive,
     Link,
 }
@@ -677,6 +678,32 @@ pub fn build_with_host(
     })
 }
 
+fn rc_referenced_files(rc_path: &Path) -> Vec<PathBuf> {
+    let Ok(text) = crate::track::read_to_string(rc_path) else {
+        return Vec::new();
+    };
+    let Some(base_dir) = rc_path.parent() else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some(start) = rest.find('"') {
+            rest = &rest[start + 1..];
+            let Some(end) = rest.find('"') else { break };
+            let candidate = &rest[..end];
+            rest = &rest[end + 1..];
+            if !candidate.is_empty() {
+                let path = util::absolute(&base_dir.join(candidate));
+                if crate::track::is_file(&path) && !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files
+}
+
 fn dependents_of(nodes: &[Node]) -> Option<Vec<Vec<usize>>> {
     let mut dependents = vec![Vec::new(); nodes.len()];
     for (idx, node) in nodes.iter().enumerate() {
@@ -940,6 +967,48 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
             objs.push(obj);
         }
 
+        if tc.os == crate::config::Os::Windows && pkg.kind != Kind::Static && !pkg.resources.is_empty() {
+            let Some(rc_prog) = &tc.rc else {
+                bail!(
+                    "package '{}': no Windows resource compiler found (tried llvm-rc, rc)",
+                    pkg.name
+                );
+            };
+            for rc_path in &pkg.resources {
+                if !crate::track::is_file(rc_path) {
+                    bail!(
+                        "package '{}': resource file {} not found",
+                        pkg.name,
+                        rc_path.display()
+                    );
+                }
+                let rel = rel_str(&pkg.root, rc_path);
+                let mut res = out_dir.join("obj").join(&pkg.name);
+                res.extend(rel.split('/'));
+                res.set_extension("res");
+                let mut inputs = vec![rc_path.clone()];
+                inputs.extend(rc_referenced_files(rc_path));
+                let node = Node {
+                    kind: NodeKind::Resource,
+                    desc: format!("RC {tag}{}", rel_str(root_dir, rc_path)),
+                    program: rc_prog.clone(),
+                    args: Args::Fixed(tc.rc_args(rc_path, &res, &cfg.includes, &cfg.defines)),
+                    cwd: rc_path.parent().unwrap_or(&pkg.root).to_path_buf(),
+                    env: Some(tc_env.clone()),
+                    inputs,
+                    outputs: vec![res.clone()],
+                    deps: edges([], order_only.iter().copied()),
+                    dep_style: DepStyle::None,
+                    rm_outputs: false,
+                    cutoff: true,
+                    hash: 0,
+                };
+                let idx = push(nodes, node);
+                obj_nodes.push(idx);
+                objs.push(res);
+            }
+        }
+
         let mut artifact = None;
         let mut launch = None;
         if pkg.kind.is_program() && objs.is_empty() {
@@ -1129,6 +1198,48 @@ mod tests {
         let with_zed_first =
             crate::scanner::load_project(&root, &both, &both, false, None, Os::host()).unwrap();
         assert_eq!(scope(&alone), scope(&with_zed_first));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_resources_compile_and_link() {
+        let root = std::env::temp_dir().join(format!("nomake_rc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+        fs::write(root.join("assets/app.ico"), [0u8; 4]).unwrap();
+        fs::write(root.join("assets/app.rc"), "1 ICON \"app.ico\"\n").unwrap();
+        fs::write(
+            root.join("nomake.toml"),
+            "[package]\nname = \"app\"\ntype = \"executable\"\n[target.windows]\nbuild.resources = [\"assets/app.rc\"]\n",
+        )
+        .unwrap();
+
+        let ws = crate::scanner::load(&root, Os::Windows).unwrap();
+        let tc = Toolchain::for_tests_on(Family::Clang, Os::Windows);
+        let graph = build(&ws, &tc, false, &root, &root.join("out")).unwrap();
+        let rc_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Resource)
+            .expect("expected RC node on Windows");
+        assert!(rc_node.inputs.iter().any(|p| p.ends_with("app.rc")));
+        assert!(rc_node.inputs.iter().any(|p| p.ends_with("app.ico")));
+        assert!(rc_node.outputs[0].extension().is_some_and(|e| e == "res"));
+
+        let link_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Link)
+            .expect("expected Link node");
+        assert!(link_node.inputs.contains(&rc_node.outputs[0]));
+
+        let ws_linux = crate::scanner::load(&root, Os::Linux).unwrap();
+        let tc_linux = Toolchain::for_tests_on(Family::Clang, Os::Linux);
+        let graph_linux = build(&ws_linux, &tc_linux, false, &root, &root.join("out")).unwrap();
+        assert!(!graph_linux.nodes.iter().any(|n| n.kind == NodeKind::Resource));
+
         fs::remove_dir_all(root).unwrap();
     }
 

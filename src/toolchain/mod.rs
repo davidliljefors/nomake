@@ -142,6 +142,8 @@ pub struct Toolchain {
     target_args: Vec<String>,
     pub cxx: PathBuf,
     pub ar: PathBuf,
+    /// Windows resource compiler (`llvm-rc`, `rc`, or `windres`), when available.
+    pub rc: Option<PathBuf>,
     /// Set on Windows, where links go straight to link.exe / lld-link.
     pub linker: Option<Linker>,
     /// Extra environment for every spawned tool (the vcvars environment when not in a developer prompt).
@@ -508,6 +510,16 @@ impl Toolchain {
             let Some(ar) = ar_names.iter().find_map(|name| which(name, &path_var)) else {
                 bail!("no archiver found (tried {})", ar_names.join(", "));
             };
+            let rc = if os == Os::Windows {
+                let rc_names: &[&str] = match family {
+                    Family::Msvc => &["rc", "llvm-rc"],
+                    Family::Gcc => &["windres", "llvm-rc", "rc"],
+                    _ => &["llvm-rc", "rc"],
+                };
+                rc_names.iter().find_map(|name| which(name, &path_var))
+            } else {
+                None
+            };
             let target_args = target_args_for(family, arch, os)?;
             let linker = match family {
                 Family::Msvc => Some(Linker {
@@ -521,6 +533,9 @@ impl Toolchain {
             };
             crate::track::note(&cxx);
             crate::track::note(&ar);
+            if let Some(rc) = &rc {
+                crate::track::note(rc);
+            }
             if let Some(linker) = &linker {
                 crate::track::note(&linker.program);
             }
@@ -530,6 +545,7 @@ impl Toolchain {
                 target_args,
                 cxx,
                 ar,
+                rc,
                 linker,
                 env,
             });
@@ -555,6 +571,7 @@ impl Toolchain {
             target_args: Vec::new(),
             cxx: "cxx".into(),
             ar: "ar".into(),
+            rc: (os == Os::Windows).then(|| "llvm-rc".into()),
             linker: None,
             env: Vec::new(),
         }
@@ -743,6 +760,45 @@ impl Toolchain {
             dialect.define.push(&mut args, define.as_str());
         }
         args.extend(spec.flags.iter().cloned());
+        args
+    }
+
+    pub fn rc_args(
+        &self,
+        src: &Path,
+        out: &Path,
+        includes: &[PathBuf],
+        defines: &[String],
+    ) -> Vec<String> {
+        let is_windres = self.rc.as_ref().is_some_and(|p| {
+            p.file_stem()
+                .is_some_and(|s| s.to_string_lossy().to_ascii_lowercase().contains("windres"))
+        });
+        let mut args = Vec::new();
+        if is_windres {
+            for dir in includes {
+                args.extend(["-I".into(), path_string(dir)]);
+            }
+            for define in defines {
+                args.extend(["-D".into(), define.clone()]);
+            }
+            args.extend([
+                "-O".into(),
+                "coff".into(),
+                "-i".into(),
+                path_string(src),
+                "-o".into(),
+                path_string(out),
+            ]);
+        } else {
+            for dir in includes {
+                args.extend(["/I".into(), path_string(dir)]);
+            }
+            for define in defines {
+                args.extend(["/D".into(), define.clone()]);
+            }
+            args.extend(["/FO".into(), path_string(out), path_string(src)]);
+        }
         args
     }
 

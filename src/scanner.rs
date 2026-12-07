@@ -24,6 +24,7 @@ pub struct Pkg {
     pub pch: Option<PathBuf>,
     pub link_flags: Vec<String>,
     pub libs: Vec<String>,
+    pub resources: Vec<PathBuf>,
     pub subsystem: Option<String>,
     pub generate: Vec<crate::config::Generate>,
     /// Indices into `Workspace::pkgs`; always lower than this package's own index.
@@ -570,6 +571,7 @@ impl Loader<'_> {
             pch: manifest.build.pch.map(|path| dir.join(path)),
             link_flags: manifest.build.link_flags,
             libs: manifest.build.libs,
+            resources: resolve(&manifest.build.resources),
             subsystem: manifest.build.subsystem,
             generate: manifest.generate,
             deps,

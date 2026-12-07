@@ -341,6 +341,9 @@ pub struct Build {
     pub shared_defines: Vec<String>,
     /// Header precompiled once and used by every C++ source in the package (clang only).
     pub pch: Option<String>,
+    /// Windows resource scripts (`.rc`) compiled to `.res` and linked into executables/DLLs.
+    #[serde(default)]
+    pub resources: Vec<String>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -669,6 +672,7 @@ fn add_build(base: &mut Build, extra: &Build) {
     base.flags.extend(extra.flags.iter().cloned());
     base.link_flags.extend(extra.link_flags.iter().cloned());
     base.libs.extend(extra.libs.iter().cloned());
+    base.resources.extend(extra.resources.iter().cloned());
     base.shared_defines
         .extend(extra.shared_defines.iter().cloned());
     if extra.pch.is_some() {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::dag::{Graph, GraphFile};
 use crate::track::{self, Dep};
 
-const MAGIC: &[u8; 8] = b"NOMKPL02";
+const MAGIC: &[u8; 8] = b"NOMKPL03";
 
 /// Header: magic, the key the plan was made for, and the byte length of the dependency list that follows.
 const HEADER: usize = 8 + 8 + 8;
