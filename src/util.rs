@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+use crate::track;
 
 /// SipHash costs more than the lookups it guards when a build touches tens of thousands of paths.
 pub type Map<K, V> = HashMap<K, V, xxhash_rust::xxh3::Xxh3DefaultBuilder>;
@@ -101,31 +102,36 @@ pub fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
 
 fn expand(dir: &Path, comps: &[&str], out: &mut Vec<PathBuf>) {
     let Some((first, rest)) = comps.split_first() else {
-        if dir.is_file() {
+        if track::is_file(dir) {
             out.push(dir.to_path_buf());
         }
         return;
     };
     if *first == "**" {
         expand(dir, rest, out);
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = track::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            let hidden = entry.file_name().to_string_lossy().starts_with('.');
-            if !hidden && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let name = entry.file_name();
+            let skip = name.to_string_lossy().starts_with('.') || name == "build";
+            if !skip && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 expand(&entry.path(), comps, out);
             }
         }
     } else if first.contains(['*', '?']) {
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = track::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            if seg_match(
-                first.as_bytes(),
-                entry.file_name().to_string_lossy().as_bytes(),
-            ) {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if !rest.is_empty()
+                && ((text.starts_with('.') && !first.starts_with('.')) || text == "build")
+            {
+                continue;
+            }
+            if seg_match(first.as_bytes(), text.as_bytes()) {
                 expand(&entry.path(), rest, out);
             }
         }

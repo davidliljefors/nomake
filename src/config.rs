@@ -1,6 +1,5 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use crate::Result;
@@ -87,12 +86,14 @@ pub struct Manifest {
     pub include_defaults: bool,
 }
 
-/// `[workspace]`: package folders built together. An entry ending in `/*` takes every subfolder with a nomake.toml.
+/// `[workspace]`: package folders built together. Globs like `*` or `crates/*` match subfolders with a nomake.toml.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceDef {
     #[serde(default)]
     pub members: Vec<String>,
+    /// Default runnable member for `nomake run` and Visual Studio startup project.
+    pub primary: Option<String>,
 }
 
 /// `[test]`: how a package of type `test` is run. It passes when it exits with 0.
@@ -103,6 +104,9 @@ pub struct TestConfig {
     pub timeout: Option<u64>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Executable dependencies built for the target before running this test, without linking them.
+    #[serde(default)]
+    pub runtime_deps: Vec<String>,
 }
 
 pub const DEFAULT_TEST_TIMEOUT: u64 = 60;
@@ -164,7 +168,7 @@ pub struct TargetDependency {
 const TARGET_NAMES: [&str; 5] = ["windows", "macos", "linux", "unix", "emscripten"];
 
 /// The operating system (or runtime) the build targets; it picks the `[target.<os>]` tables.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(clippy::enum_variant_names)]
 pub enum Os {
     Windows,
@@ -260,7 +264,7 @@ impl Package {
             .enumerate()
             .all(|(at, kind)| !kinds[..at].contains(kind));
         if kinds.is_empty() || (kinds.len() > 1 && !libraries) || !unique {
-            bail!("type must be one kind, or a list of different libraries such as [\"shared\", \"static\"]");
+            bail!("type must be one kind or a list of distinct libraries, e.g. [\"shared\", \"static\"]");
         }
         Ok(())
     }
@@ -297,7 +301,7 @@ pub struct Include {
     pub private: Vec<String>,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Crt {
     #[default]
@@ -337,6 +341,9 @@ pub struct Build {
     pub shared_defines: Vec<String>,
     /// Header precompiled once and used by every C++ source in the package (clang only).
     pub pch: Option<String>,
+    /// Windows resource scripts (`.rc`) compiled to `.res` and linked into executables/DLLs.
+    #[serde(default)]
+    pub resources: Vec<String>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -434,7 +441,7 @@ impl Generate {
         }
         if self.tool.is_some() && self.batch {
             bail!(
-                "[[generate]] '{}': a tool step runs once per input",
+                "[[generate]] '{}': `batch` is not allowed with `tool`",
                 self.label()
             );
         }
@@ -444,7 +451,7 @@ impl Generate {
 
 impl Manifest {
     pub fn load(path: &Path) -> Result<Manifest> {
-        let text = fs::read_to_string(path)?;
+        let text = crate::track::read_to_string(path)?;
         let manifest: Manifest =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         manifest
@@ -540,7 +547,7 @@ impl Manifest {
                         theirs.is_some() && mine != theirs
                     };
                     if differs(&dep.path, &extra.path) || differs(&dep.version, &extra.version) {
-                        bail!("[target.{name}.dependencies] {key}: conflicts with the entry in [dependencies]");
+                        bail!("[target.{name}.dependencies] {key}: conflicts with [dependencies]");
                     }
                     dep.public = extra.public.unwrap_or(dep.public);
                     dep.default_features = extra.default_features.unwrap_or(dep.default_features);
@@ -572,7 +579,11 @@ impl Manifest {
 
     fn check(&self) -> Result<()> {
         self.package.check()?;
-        if !self.package.is_test() && (self.test.timeout.is_some() || !self.test.args.is_empty()) {
+        if !self.package.is_test()
+            && (self.test.timeout.is_some()
+                || !self.test.args.is_empty()
+                || !self.test.runtime_deps.is_empty())
+        {
             bail!("[test] needs type = \"test\"");
         }
         if let Some(source) = &self.source {
@@ -609,7 +620,7 @@ impl Manifest {
             Some(kind) => {
                 if !offered.contains(&kind) {
                     bail!(
-                        "package '{}' cannot be built as {kind:?}; it offers {:?}",
+                        "package '{}' cannot be built as {kind:?} (offers {:?})",
                         self.package.name,
                         offered
                     );
@@ -661,6 +672,7 @@ fn add_build(base: &mut Build, extra: &Build) {
     base.flags.extend(extra.flags.iter().cloned());
     base.link_flags.extend(extra.link_flags.iter().cloned());
     base.libs.extend(extra.libs.iter().cloned());
+    base.resources.extend(extra.resources.iter().cloned());
     base.shared_defines
         .extend(extra.shared_defines.iter().cloned());
     if extra.pch.is_some() {
@@ -692,6 +704,10 @@ mod tests {
         let plain: Manifest =
             toml::from_str("[package]\nname = \"a\"\n\n[test]\ntimeout = 5\n").unwrap();
         assert!(plain.check().is_err());
+        let plain_rt: Manifest =
+            toml::from_str("[package]\nname = \"a\"\n\n[test]\nruntime_deps = [\"helper\"]\n")
+                .unwrap();
+        assert!(plain_rt.check().is_err());
         let mixed: Manifest =
             toml::from_str("[package]\nname = \"a\"\ntype = [\"static\", \"test\"]\n").unwrap();
         assert!(mixed.check().is_err());

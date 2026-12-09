@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{self, Crt, Kind, Os};
 use crate::Result;
 
@@ -12,14 +14,11 @@ mod flags;
 use flags::*;
 
 /// How a built target is executed by `nomake run` or `nomake test`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Launch {
     Native(PathBuf),
     Node(PathBuf),
-    Unsupported {
-        artifact: PathBuf,
-        reason: &'static str,
-    },
+    Unsupported { artifact: PathBuf, reason: String },
 }
 
 impl Launch {
@@ -38,7 +37,7 @@ impl Launch {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Family {
     Gcc,
     Clang,
@@ -129,13 +128,13 @@ impl Arch {
 }
 
 /// The real linker, run without the compiler driver; the driver only adds start-up cost and paths we can capture once.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Linker {
     pub program: PathBuf,
     prefix: Vec<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Toolchain {
     pub family: Family,
     pub os: Os,
@@ -143,6 +142,8 @@ pub struct Toolchain {
     target_args: Vec<String>,
     pub cxx: PathBuf,
     pub ar: PathBuf,
+    /// Windows resource compiler (`llvm-rc`, `rc`, or `windres`), when available.
+    pub rc: Option<PathBuf>,
     /// Set on Windows, where links go straight to link.exe / lld-link.
     pub linker: Option<Linker>,
     /// Extra environment for every spawned tool (the vcvars environment when not in a developer prompt).
@@ -234,12 +235,12 @@ fn family_of(cxx: &str) -> Family {
 pub(super) fn which(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     let direct = Path::new(name);
     if direct.components().count() > 1 {
-        return direct.is_file().then(|| direct.to_path_buf());
+        return crate::track::is_file(direct).then(|| direct.to_path_buf());
     }
     for dir in std::env::split_paths(path_var) {
         for ext in ["", ".exe", ".bat"] {
             let candidate = dir.join(format!("{name}{ext}"));
-            if candidate.is_file() {
+            if crate::track::is_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -267,10 +268,7 @@ fn vcvars_env(arch: Arch) -> Result<Vec<(String, String)>> {
         .output()?;
     let install = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if install.is_empty() {
-        bail!(
-            "Visual Studio with the C++ tools for {} was not found",
-            arch.name()
-        );
+        bail!("Visual Studio C++ tools for {} not found", arch.name());
     }
     let vcvarsall = Path::new(&install).join(r"VC\Auxiliary\Build\vcvarsall.bat");
     let output = Command::new("cmd")
@@ -300,7 +298,7 @@ fn vcvars_env(_arch: Arch) -> Result<Vec<(String, String)>> {
 /// vcvarsall takes seconds, so the variables it changes are cached until an include or lib directory they name disappears.
 fn cached_vcvars(arch: Arch, cache: &Path) -> Result<Vec<(String, String)>> {
     let file = cache.join(format!(".nomake_vcvars_{}", arch.name()));
-    if let Ok(text) = fs::read_to_string(&file) {
+    if let Ok(text) = crate::track::read_to_string(&file) {
         let env: Vec<(String, String)> = text
             .lines()
             .filter_map(|line| line.split_once('='))
@@ -313,7 +311,7 @@ fn cached_vcvars(arch: Arch, cache: &Path) -> Result<Vec<(String, String)>> {
             })
             .flat_map(|(_, value)| value.split(';'))
             .filter(|dir| !dir.is_empty())
-            .all(|dir| Path::new(dir).is_dir());
+            .all(|dir| crate::track::is_dir(Path::new(dir)));
         if dirs_exist {
             return Ok(env);
         }
@@ -327,6 +325,7 @@ fn cached_vcvars(arch: Arch, cache: &Path) -> Result<Vec<(String, String)>> {
             .map(|(key, value)| format!("{key}={value}\n"))
             .collect::<String>(),
     )?;
+    crate::track::refresh(&file);
     Ok(env)
 }
 
@@ -375,14 +374,14 @@ fn driver_linker(
         cxx.file_stem().unwrap().to_string_lossy(),
         arch.name()
     ));
-    if let Ok(text) = fs::read_to_string(&file) {
+    if let Ok(text) = crate::track::read_to_string(&file) {
         let mut lines = text.lines();
         if lines.next() == Some(key.as_str()) {
             let words: Vec<String> = lines.map(String::from).collect();
             if words
                 .iter()
                 .filter_map(|word| word.strip_prefix("-libpath:"))
-                .all(|dir| Path::new(dir).is_dir())
+                .all(|dir| crate::track::is_dir(Path::new(dir)))
             {
                 return Ok(Linker {
                     program: PathBuf::from(&words[0]),
@@ -406,16 +405,14 @@ fn driver_linker(
     let output = command.output()?;
     let text = String::from_utf8_lossy(&output.stderr);
     let Some(line) = text.lines().rev().find(|line| line.contains("lld-link")) else {
-        bail!(
-            "could not find the lld-link command in `{} -###`",
-            cxx.display()
-        );
+        bail!("lld-link not found in `{} -###`", cxx.display());
     };
     let words: Vec<String> = quoted_words(line)
         .into_iter()
         .filter(|word| !word.starts_with("-out:") && word != "probe.o")
         .collect();
     fs::write(&file, format!("{key}\n{}\n", words.join("\n")))?;
+    crate::track::refresh(&file);
     Ok(Linker {
         program: PathBuf::from(&words[0]),
         prefix: words[1..].to_vec(),
@@ -435,7 +432,7 @@ fn target_args_for(family: Family, arch: Arch, os: Os) -> Result<Vec<String>> {
         Family::Gcc if arch == host => Ok(Vec::new()),
         Family::Gcc if arch == Arch::X86 && host == Arch::X64 => Ok(vec!["-m32".into()]),
         Family::Gcc => bail!(
-            "g++ cannot target {}; set CXX or [toolchain] cxx to a cross compiler",
+            "g++ cannot target {} (set CXX or [toolchain] cxx to a cross compiler)",
             arch.name()
         ),
     }
@@ -490,7 +487,7 @@ impl Toolchain {
             };
             if (family == Family::Emscripten) != (os == Os::Emscripten) {
                 bail!(
-                    "{candidate} and -a {} do not go together: em++ only builds wasm32",
+                    "{candidate} does not match -a {} (em++ targets wasm32 only)",
                     arch.name()
                 );
             }
@@ -532,6 +529,16 @@ impl Toolchain {
             let Some(ar) = ar_names.iter().find_map(|name| which(name, &path_var)) else {
                 bail!("no archiver found (tried {})", ar_names.join(", "));
             };
+            let rc = if os == Os::Windows {
+                let rc_names: &[&str] = match family {
+                    Family::Msvc => &["rc", "llvm-rc"],
+                    Family::Gcc => &["windres", "llvm-rc", "rc"],
+                    _ => &["llvm-rc", "rc"],
+                };
+                rc_names.iter().find_map(|name| which(name, &path_var))
+            } else {
+                None
+            };
             let target_args = target_args_for(family, arch, os)?;
             let linker = match family {
                 Family::Msvc => Some(Linker {
@@ -543,12 +550,21 @@ impl Toolchain {
                 }
                 _ => None,
             };
+            crate::track::note(&cxx);
+            crate::track::note(&ar);
+            if let Some(rc) = &rc {
+                crate::track::note(rc);
+            }
+            if let Some(linker) = &linker {
+                crate::track::note(&linker.program);
+            }
             return Ok(Toolchain {
                 family,
                 os,
                 target_args,
                 cxx,
                 ar,
+                rc,
                 linker,
                 env,
             });
@@ -574,6 +590,7 @@ impl Toolchain {
             target_args: Vec::new(),
             cxx: "cxx".into(),
             ar: "ar".into(),
+            rc: (os == Os::Windows).then(|| "llvm-rc".into()),
             linker: None,
             env: Vec::new(),
         }
@@ -768,6 +785,45 @@ impl Toolchain {
             dialect.define.push(&mut args, define.as_str());
         }
         args.extend(spec.flags.iter().cloned());
+        args
+    }
+
+    pub fn rc_args(
+        &self,
+        src: &Path,
+        out: &Path,
+        includes: &[PathBuf],
+        defines: &[String],
+    ) -> Vec<String> {
+        let is_windres = self.rc.as_ref().is_some_and(|p| {
+            p.file_stem()
+                .is_some_and(|s| s.to_string_lossy().to_ascii_lowercase().contains("windres"))
+        });
+        let mut args = Vec::new();
+        if is_windres {
+            for dir in includes {
+                args.extend(["-I".into(), path_string(dir)]);
+            }
+            for define in defines {
+                args.extend(["-D".into(), define.clone()]);
+            }
+            args.extend([
+                "-O".into(),
+                "coff".into(),
+                "-i".into(),
+                path_string(src),
+                "-o".into(),
+                path_string(out),
+            ]);
+        } else {
+            for dir in includes {
+                args.extend(["/I".into(), path_string(dir)]);
+            }
+            for define in defines {
+                args.extend(["/D".into(), define.clone()]);
+            }
+            args.extend(["/FO".into(), path_string(out), path_string(src)]);
+        }
         args
     }
 

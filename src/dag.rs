@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Crt, Generate, Kind};
 use crate::scanner::{Pkg, Workspace};
@@ -11,14 +12,20 @@ use crate::toolchain::{CompileSpec, Family, Launch, LinkSpec, Pch, SourceLang, T
 use crate::util::{self, rel_str};
 use crate::Result;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+mod cache;
+
+pub use cache::GraphFile;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeKind {
     Generate,
     Compile,
+    Resource,
     Archive,
     Link,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub enum DepStyle {
     None,
     /// Makefile-style depfile written by `-MMD -MF`.
@@ -27,6 +34,7 @@ pub enum DepStyle {
     Msvc,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Edge {
     pub node: usize,
     /// Must finish first, but does not by itself make this node dirty.
@@ -81,6 +89,7 @@ pub enum Args {
     Compile { cfg: Arc<CompileCfg>, lang: SourceLang },
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ToolEnv {
     pub vars: Vec<(String, String)>,
     pub sys_includes: Vec<String>,
@@ -172,7 +181,7 @@ impl Header {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
     pub pkg_dir: PathBuf,
     pub artifact: PathBuf,
@@ -229,7 +238,10 @@ fn target_reachable(ws: &Workspace) -> Vec<bool> {
     }
     while let Some(idx) = stack.pop() {
         for &dep in ws.pkgs[idx].deps.iter().chain(&ws.pkgs[idx].peers) {
-            if ws.pkgs[dep].kind == Kind::Executable && !ws.roots.contains(&dep) {
+            if ws.pkgs[dep].kind == Kind::Executable
+                && !ws.roots.contains(&dep)
+                && !ws.pkgs[idx].test_runtime_deps.contains(&dep)
+            {
                 continue;
             }
             if !reachable[dep] {
@@ -242,13 +254,13 @@ fn target_reachable(ws: &Workspace) -> Vec<bool> {
 }
 
 /// Packages linked into `pkg_idx`. A shared library carries its own dependencies, so the search stops there;
-/// a program dependency (such as a tool) is never linked.
+/// a program or `[test] runtime_deps` dependency is never linked.
 fn closure(ws: &Workspace, pkg_idx: usize) -> Vec<usize> {
     let mut seen = BTreeSet::new();
     let mut stack = vec![pkg_idx];
     while let Some(current) = stack.pop() {
         for &dep in &ws.pkgs[current].deps {
-            if ws.pkgs[dep].kind.is_program() {
+            if ws.pkgs[dep].kind.is_program() || ws.pkgs[current].test_runtime_deps.contains(&dep) {
                 continue;
             }
             if seen.insert(dep) && ws.pkgs[dep].kind != Kind::Shared {
@@ -262,7 +274,12 @@ fn closure(ws: &Workspace, pkg_idx: usize) -> Vec<usize> {
 /// Packages whose headers and defines `pkg_idx` sees: its direct dependencies and peers plus whatever those re-export.
 fn visible(ws: &Workspace, pkg_idx: usize) -> Vec<usize> {
     let mut seen = BTreeSet::new();
-    let mut stack: Vec<usize> = ws.pkgs[pkg_idx].deps.clone();
+    let mut stack: Vec<usize> = ws.pkgs[pkg_idx]
+        .deps
+        .iter()
+        .copied()
+        .filter(|dep| !ws.pkgs[pkg_idx].test_runtime_deps.contains(dep))
+        .collect();
     stack.extend(&ws.pkgs[pkg_idx].peers);
     while let Some(current) = stack.pop() {
         if seen.insert(current) {
@@ -534,13 +551,14 @@ const TEST_RUNNER_C: &str = include_str!("testsupport/runner.c");
 
 /// Writes the test runner next to the package's generated files and returns the path of its source.
 /// Files are only rewritten when their content changes so they don't invalidate the build.
-fn write_test_support(gen_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn write_test_support(gen_dir: &Path) -> Result<PathBuf> {
     let dir = gen_dir.join("nomake");
     std::fs::create_dir_all(&dir)?;
     for (name, text) in [("tests.h", TESTS_H), ("runner.c", TEST_RUNNER_C)] {
         let path = dir.join(name);
-        if std::fs::read_to_string(&path).map_or(true, |old| old != text) {
+        if crate::track::read_to_string(&path).map_or(true, |old| old != text) {
             std::fs::write(&path, text)?;
+            crate::track::refresh(&path);
         }
     }
     Ok(util::absolute(&dir.join("runner.c")))
@@ -653,20 +671,52 @@ pub fn build_with_host(
         })
         .collect::<Result<_>>()?;
 
-    let mut dependents = vec![Vec::new(); acc.nodes.len()];
-    for (idx, node) in acc.nodes.iter().enumerate() {
-        for edge in &node.deps {
-            debug_assert!(edge.node < idx);
-            dependents[edge.node].push(idx);
-        }
-    }
     Ok(Graph {
+        dependents: dependents_of(&acc.nodes).expect("graph edges point to earlier nodes"),
         nodes: acc.nodes,
         headers: acc.headers,
-        dependents,
         root_dir: root_dir.to_path_buf(),
         targets,
     })
+}
+
+fn rc_referenced_files(rc_path: &Path) -> Vec<PathBuf> {
+    let Ok(text) = crate::track::read_to_string(rc_path) else {
+        return Vec::new();
+    };
+    let Some(base_dir) = rc_path.parent() else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some(start) = rest.find('"') {
+            rest = &rest[start + 1..];
+            let Some(end) = rest.find('"') else { break };
+            let candidate = &rest[..end];
+            rest = &rest[end + 1..];
+            if !candidate.is_empty() {
+                let path = util::absolute(&base_dir.join(candidate));
+                if crate::track::is_file(&path) && !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files
+}
+
+fn dependents_of(nodes: &[Node]) -> Option<Vec<Vec<usize>>> {
+    let mut dependents = vec![Vec::new(); nodes.len()];
+    for (idx, node) in nodes.iter().enumerate() {
+        for edge in &node.deps {
+            if edge.node >= idx {
+                return None;
+            }
+            dependents.get_mut(edge.node)?.push(idx);
+        }
+    }
+    Some(dependents)
 }
 
 fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
@@ -741,7 +791,7 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                 if tc.family == Family::Gcc {
                     bail!("package '{}': pch is not supported with g++ yet", pkg.name);
                 }
-                if !header.is_file() {
+                if !crate::track::is_file(header) {
                     bail!(
                         "package '{}': pch header {} not found",
                         pkg.name,
@@ -786,7 +836,10 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
         for dir in pkg.include_public.iter().chain(&pkg.include_private) {
             crate::scanner::collect_headers(dir, true, &mut found);
         }
-        for dir in sources.iter().filter_map(|(src, _)| src.parent()) {
+        for dir in sources
+            .iter()
+            .filter_map(|(src, producer)| producer.is_none().then(|| src.parent()).flatten())
+        {
             crate::scanner::collect_headers(dir, false, &mut found);
         }
         found.extend(
@@ -818,9 +871,10 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                 // cl can only create a PCH while compiling a source file, so a stub includes the header.
                 let stub = pch_dir.join(format!("{name}.cpp"));
                 let text = format!("#include \"{name}\"\n");
-                if std::fs::read_to_string(&stub).map_or(true, |old| old != text) {
+                if crate::track::read_to_string(&stub).map_or(true, |old| old != text) {
                     std::fs::create_dir_all(pch_dir)?;
                     std::fs::write(&stub, text)?;
+                    crate::track::refresh(&stub);
                 }
                 let obj = pch_dir.join(format!("{name}.obj"));
                 (stub, obj.clone(), vec![file.clone(), obj], DepStyle::Msvc)
@@ -924,6 +978,48 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
             nodes.push(node);
             obj_nodes.push(nodes.len() - 1);
             objs.push(obj);
+        }
+
+        if tc.os == crate::config::Os::Windows && pkg.kind != Kind::Static && !pkg.resources.is_empty() {
+            let Some(rc_prog) = &tc.rc else {
+                bail!(
+                    "package '{}': no Windows resource compiler found (tried llvm-rc, rc)",
+                    pkg.name
+                );
+            };
+            for rc_path in &pkg.resources {
+                if !crate::track::is_file(rc_path) {
+                    bail!(
+                        "package '{}': resource file {} not found",
+                        pkg.name,
+                        rc_path.display()
+                    );
+                }
+                let rel = rel_str(&pkg.root, rc_path);
+                let mut res = out_dir.join("obj").join(&pkg.name);
+                res.extend(rel.split('/'));
+                res.set_extension("res");
+                let mut inputs = vec![rc_path.clone()];
+                inputs.extend(rc_referenced_files(rc_path));
+                let node = Node {
+                    kind: NodeKind::Resource,
+                    desc: format!("RC {tag}{}", rel_str(root_dir, rc_path)),
+                    program: rc_prog.clone(),
+                    args: Args::Fixed(tc.rc_args(rc_path, &res, &cfg.includes, &cfg.defines)),
+                    cwd: rc_path.parent().unwrap_or(&pkg.root).to_path_buf(),
+                    env: Some(tc_env.clone()),
+                    inputs,
+                    outputs: vec![res.clone()],
+                    deps: edges([], order_only.iter().copied()),
+                    dep_style: DepStyle::None,
+                    rm_outputs: false,
+                    cutoff: true,
+                    hash: 0,
+                };
+                let idx = push(nodes, node);
+                obj_nodes.push(idx);
+                objs.push(res);
+            }
         }
 
         let mut artifact = None;
@@ -1111,10 +1207,52 @@ mod tests {
         };
         let alone = crate::scanner::load(&root.join("app"), Os::host()).unwrap();
         // Loading zed first gives it the lower package index.
+        let both = [root.join("zed"), root.join("app")];
         let with_zed_first =
-            crate::scanner::load_roots(&root, &[root.join("zed"), root.join("app")], Os::host())
-                .unwrap();
+            crate::scanner::load_project(&root, &both, &both, false, None, Os::host()).unwrap();
         assert_eq!(scope(&alone), scope(&with_zed_first));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_resources_compile_and_link() {
+        let root = std::env::temp_dir().join(format!("nomake_rc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("src/main.cpp"), "int main() { return 0; }\n").unwrap();
+        fs::write(root.join("assets/app.ico"), [0u8; 4]).unwrap();
+        fs::write(root.join("assets/app.rc"), "1 ICON \"app.ico\"\n").unwrap();
+        fs::write(
+            root.join("nomake.toml"),
+            "[package]\nname = \"app\"\ntype = \"executable\"\n[target.windows]\nbuild.resources = [\"assets/app.rc\"]\n",
+        )
+        .unwrap();
+
+        let ws = crate::scanner::load(&root, Os::Windows).unwrap();
+        let tc = Toolchain::for_tests_on(Family::Clang, Os::Windows);
+        let graph = build(&ws, &tc, false, &root, &root.join("out")).unwrap();
+        let rc_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Resource)
+            .expect("expected RC node on Windows");
+        assert!(rc_node.inputs.iter().any(|p| p.ends_with("app.rc")));
+        assert!(rc_node.inputs.iter().any(|p| p.ends_with("app.ico")));
+        assert!(rc_node.outputs[0].extension().is_some_and(|e| e == "res"));
+
+        let link_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Link)
+            .expect("expected Link node");
+        assert!(link_node.inputs.contains(&rc_node.outputs[0]));
+
+        let ws_linux = crate::scanner::load(&root, Os::Linux).unwrap();
+        let tc_linux = Toolchain::for_tests_on(Family::Clang, Os::Linux);
+        let graph_linux = build(&ws_linux, &tc_linux, false, &root, &root.join("out")).unwrap();
+        assert!(!graph_linux.nodes.iter().any(|n| n.kind == NodeKind::Resource));
+
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1255,6 +1393,113 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("cannot run on the host"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cross_target_keeps_test_runtime_deps_on_target_and_generators_on_host() {
+        let root = std::env::temp_dir().join(format!("nomake_rt_dep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["gen", "helper", "plugin", "suite/data"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(
+            root.join("gen/nomake.toml"),
+            "[package]\nname = \"gen\"\ntype = \"executable\"\n[sources]\nfiles = [\"main.cpp\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("gen/main.cpp"), "").unwrap();
+        fs::write(
+            root.join("helper/nomake.toml"),
+            "[package]\nname = \"helper\"\ntype = \"executable\"\n[sources]\nfiles = [\"main.cpp\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("helper/main.cpp"), "").unwrap();
+        fs::write(
+            root.join("plugin/nomake.toml"),
+            "[package]\nname = \"plugin\"\ntype = \"shared\"\n[sources]\nfiles = [\"plugin.cpp\"]\n\
+             [build]\npublic_defines = [\"PLUGIN_LEAK=1\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("plugin/plugin.cpp"), "").unwrap();
+        fs::write(
+            root.join("suite/nomake.toml"),
+            "[package]\nname = \"suite\"\ntype = \"test\"\n[sources]\nfiles = [\"test.cpp\"]\n\
+             [dependencies]\ngen = { path = \"../gen\" }\nhelper = { path = \"../helper\" }\n\
+             [[generate]]\ntool = \"gen\"\ninputs = [\"data/*.x\"]\noutputs = [\"{stem}.gen.cpp\"]\n\
+             [test]\nruntime_deps = [\"helper\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("suite/test.cpp"), "").unwrap();
+        fs::write(root.join("suite/data/a.x"), "").unwrap();
+
+        let ws = crate::scanner::load(&root.join("suite"), Os::Emscripten).unwrap();
+        let tools = tool_roots(&ws);
+        assert_eq!(tools, vec![crate::util::absolute(&root.join("gen"))]);
+        let host_ws = crate::scanner::load_host_tools(&root, &tools).unwrap();
+        let host_tc = Toolchain::for_tests(Family::Clang);
+        let wasm_tc = Toolchain::for_tests(Family::Emscripten);
+        let graph = build_with_host(
+            &ws,
+            &wasm_tc,
+            Some((&host_ws, &host_tc)),
+            false,
+            &root,
+            &root.join("build"),
+        )
+        .unwrap();
+
+        assert!(graph.nodes.iter().any(|n| n.desc == "LINK [host] gen"));
+        assert!(!graph.nodes.iter().any(|n| n.desc == "LINK gen"));
+        assert!(graph.nodes.iter().any(|n| n.desc == "LINK helper"));
+        assert!(!graph.nodes.iter().any(|n| n.desc == "LINK [host] helper"));
+
+        let suite_link = graph.nodes.iter().find(|n| n.desc == "LINK suite").unwrap();
+        assert!(suite_link
+            .inputs
+            .iter()
+            .all(|input| input.file_stem().and_then(|s| s.to_str()) != Some("helper")));
+
+        // On native targets, a shared-library runtime_dep is built without being linked or leaking defines.
+        fs::write(
+            root.join("suite/nomake.toml"),
+            "[package]\nname = \"suite\"\ntype = \"test\"\n[sources]\nfiles = [\"test.cpp\"]\n\
+             [dependencies]\nhelper = { path = \"../helper\" }\nplugin = { path = \"../plugin\" }\n\
+             [test]\nruntime_deps = [\"helper\", \"plugin\"]\n",
+        )
+        .unwrap();
+        let native_ws = crate::scanner::load(&root.join("suite"), Os::host()).unwrap();
+        let native_graph = build(&native_ws, &host_tc, false, &root, &root.join("build")).unwrap();
+        assert!(native_graph.nodes.iter().any(|n| n.desc == "LINK helper"));
+        assert!(native_graph.nodes.iter().any(|n| n.desc == "LINK plugin"));
+        let native_suite_link = native_graph
+            .nodes
+            .iter()
+            .find(|n| n.desc == "LINK suite")
+            .unwrap();
+        assert!(native_suite_link.inputs.iter().all(|input| {
+            let name = input.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            !name.contains("helper") && !name.contains("plugin")
+        }));
+        let suite_idx = native_ws
+            .pkgs
+            .iter()
+            .position(|p| p.name == "suite")
+            .unwrap();
+        let (_, suite_defines) = compile_scope(&native_ws, suite_idx, &root.join("gen"));
+        assert!(!suite_defines.iter().any(|d| d.contains("PLUGIN_LEAK")));
+
+        // A static library runtime_dep is rejected clearly.
+        fs::write(
+            root.join("helper/nomake.toml"),
+            "[package]\nname = \"helper\"\ntype = \"static\"\n[sources]\nfiles = [\"main.cpp\"]\n",
+        )
+        .unwrap();
+        let err = crate::scanner::load(&root.join("suite"), Os::host())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("runtime_deps 'helper' must be an executable or shared library"));
         fs::remove_dir_all(root).unwrap();
     }
 
