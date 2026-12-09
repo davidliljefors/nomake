@@ -393,7 +393,7 @@ impl Loader<'_> {
     }
 }
 
-pub const SOURCE_EXTS: [&str; 4] = ["cpp", "cc", "cxx", "c"];
+pub const SOURCE_EXTS: [&str; 6] = ["cpp", "cc", "cxx", "c", "mm", "m"];
 
 pub fn is_source(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {

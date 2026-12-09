@@ -149,11 +149,30 @@ pub struct Toolchain {
     pub env: Vec<(String, String)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SourceLang {
+    C,
+    Cxx,
+    ObjC,
+    ObjCxx,
+}
+
+impl SourceLang {
+    pub fn from_path(path: &Path) -> Self {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("c") => Self::C,
+            Some(ext) if ext.eq_ignore_ascii_case("m") => Self::ObjC,
+            Some(ext) if ext.eq_ignore_ascii_case("mm") => Self::ObjCxx,
+            _ => Self::Cxx,
+        }
+    }
+}
+
 pub struct CompileSpec<'a> {
     pub src: &'a Path,
     pub obj: &'a Path,
     pub depfile: &'a Path,
-    pub is_c: bool,
+    pub lang: SourceLang,
     pub std: &'a str,
     pub includes: &'a [PathBuf],
     pub defines: &'a [String],
@@ -687,13 +706,19 @@ impl Toolchain {
         let dialect = if msvc { &MSVC_COMPILE } else { &GNU_COMPILE };
         let mut args: Vec<String> = self.target_args.clone();
         flags::extend(&mut args, dialect.always);
-        if spec.is_c {
-            flags::extend(&mut args, dialect.c_source);
-        } else {
-            if !msvc && matches!(spec.pch, Pch::Build { .. }) {
-                flags::extend(&mut args, GNU_PCH_HEADER_LANG);
+        match spec.lang {
+            SourceLang::C => flags::extend(&mut args, dialect.c_source),
+            SourceLang::ObjC => flags::extend(&mut args, dialect.objc_source),
+            SourceLang::ObjCxx => {
+                flags::extend(&mut args, dialect.objcxx_source);
+                dialect.std.push(&mut args, spec.std);
             }
-            dialect.std.push(&mut args, spec.std);
+            SourceLang::Cxx => {
+                if !msvc && matches!(spec.pch, Pch::Build { .. }) {
+                    flags::extend(&mut args, GNU_PCH_HEADER_LANG);
+                }
+                dialect.std.push(&mut args, spec.std);
+            }
         }
         match (spec.pch, msvc) {
             (Pch::None, _) | (Pch::Build { .. }, false) => {}
@@ -827,7 +852,7 @@ mod tests {
             src: Path::new("a.c"),
             obj: Path::new("a.o"),
             depfile: Path::new("a.d"),
-            is_c: true,
+            lang: SourceLang::C,
             std: "20",
             includes: &[PathBuf::from("inc")],
             defines: &["X=1".to_string()],
@@ -837,6 +862,39 @@ mod tests {
             pch: Pch::None,
         };
         Toolchain::for_tests(family).compile_args(&spec).join(" ")
+    }
+
+    #[test]
+    fn source_lang_detects_extensions_and_emits_language_flags() {
+        assert_eq!(SourceLang::from_path(Path::new("a.c")), SourceLang::C);
+        assert_eq!(SourceLang::from_path(Path::new("a.m")), SourceLang::ObjC);
+        assert_eq!(SourceLang::from_path(Path::new("a.mm")), SourceLang::ObjCxx);
+        assert_eq!(SourceLang::from_path(Path::new("a.cpp")), SourceLang::Cxx);
+        assert_eq!(SourceLang::from_path(Path::new("a.MM")), SourceLang::ObjCxx);
+
+        let tc = Toolchain::for_tests_on(Family::Clang, Os::MacOs);
+        let make = |src: &str, lang: SourceLang| {
+            tc.compile_args(&CompileSpec {
+                src: Path::new(src),
+                obj: Path::new("a.o"),
+                depfile: Path::new("a.d"),
+                lang,
+                std: "20",
+                includes: &[],
+                defines: &[],
+                flags: &[],
+                release: false,
+                crt: Crt::Dynamic,
+                pch: Pch::None,
+            })
+            .join(" ")
+        };
+
+        let objc = make("a.m", SourceLang::ObjC);
+        assert!(objc.contains("-x objective-c") && !objc.contains("-std=c++"));
+
+        let objcxx = make("a.mm", SourceLang::ObjCxx);
+        assert!(objcxx.contains("-x objective-c++") && objcxx.contains("-std=c++20"));
     }
 
     fn link(linker: Option<Vec<&str>>, crt: Crt) -> String {

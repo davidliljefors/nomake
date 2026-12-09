@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use crate::config::{Crt, Generate, Kind};
 use crate::scanner::{Pkg, Workspace};
-use crate::toolchain::{CompileSpec, Family, Launch, LinkSpec, Pch, Toolchain};
+use crate::toolchain::{CompileSpec, Family, Launch, LinkSpec, Pch, SourceLang, Toolchain};
 use crate::util::{self, rel_str};
 use crate::Result;
 
@@ -55,13 +55,13 @@ impl CompileCfg {
         src: &'a Path,
         obj: &'a Path,
         depfile: &'a Path,
-        is_c: bool,
+        lang: SourceLang,
     ) -> CompileSpec<'a> {
         CompileSpec {
             src,
             obj,
             depfile,
-            is_c,
+            lang,
             std: &self.std,
             includes: &self.includes,
             defines: &self.defines,
@@ -69,7 +69,7 @@ impl CompileCfg {
             release: self.release,
             crt: self.crt,
             pch: match &self.pch {
-                Some((name, file)) if !is_c => Pch::Use { name, file },
+                Some((name, file)) if lang == SourceLang::Cxx => Pch::Use { name, file },
                 _ => Pch::None,
             },
         }
@@ -78,7 +78,7 @@ impl CompileCfg {
 
 pub enum Args {
     Fixed(Vec<String>),
-    Compile { cfg: Arc<CompileCfg>, is_c: bool },
+    Compile { cfg: Arc<CompileCfg>, lang: SourceLang },
 }
 
 pub struct ToolEnv {
@@ -108,7 +108,7 @@ impl Node {
     pub fn args(&self) -> Cow<'_, [String]> {
         match &self.args {
             Args::Fixed(args) => Cow::Borrowed(args),
-            Args::Compile { cfg, is_c } => {
+            Args::Compile { cfg, lang } => {
                 let depfile = match &self.dep_style {
                     DepStyle::Gcc(path) => path.as_path(),
                     _ => Path::new(""),
@@ -117,7 +117,7 @@ impl Node {
                     &self.inputs[0],
                     &self.outputs[0],
                     depfile,
-                    *is_c,
+                    *lang,
                 )))
             }
         }
@@ -155,10 +155,12 @@ impl Header {
 
     pub fn args(&self) -> Vec<String> {
         let depfile = self.obj.with_extension("d");
-        let mut args = self
-            .cfg
-            .tc
-            .compile_args(&self.cfg.spec(&self.path, &self.obj, &depfile, false));
+        let mut args = self.cfg.tc.compile_args(&self.cfg.spec(
+            &self.path,
+            &self.obj,
+            &depfile,
+            SourceLang::Cxx,
+        ));
         // The extension alone would make `.h` a C header.
         let lang: &[&str] = if self.cfg.tc.msvc_style() {
             &["/TP"]
@@ -286,9 +288,9 @@ fn hashed(mut node: Node) -> Node {
             }
             util::hash(cmd.as_bytes())
         }
-        Args::Compile { cfg, is_c } => util::hash_seeded(
+        Args::Compile { cfg, lang } => util::hash_seeded(
             node.inputs[0].as_os_str().as_encoded_bytes(),
-            cfg.hash + *is_c as u64,
+            cfg.hash + *lang as u64,
         ),
     };
     node
@@ -771,7 +773,12 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
             pch: pch.clone(),
             hash: 0,
         };
-        let probe = tc.compile_args(&cfg.spec(Path::new(""), Path::new(""), Path::new(""), false));
+        let probe = tc.compile_args(&cfg.spec(
+            Path::new(""),
+            Path::new(""),
+            Path::new(""),
+            SourceLang::Cxx,
+        ));
         cfg.hash = util::hash(format!("{}\0{}", tc.cxx.display(), probe.join("\0")).as_bytes());
         let cfg = Arc::new(cfg);
 
@@ -826,7 +833,7 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                 )
             };
             let depfile = file.with_extension("pch.d");
-            let mut spec = cfg.spec(&src, &obj, &depfile, false);
+            let mut spec = cfg.spec(&src, &obj, &depfile, SourceLang::Cxx);
             spec.pch = Pch::Build { name, file };
             let node = Node {
                 kind: NodeKind::Compile,
@@ -863,27 +870,33 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                     src.extension().unwrap().to_string_lossy()
                 ));
                 let depfile = obj.with_extension(format!("{obj_ext}.d"));
-                let is_c = src
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("c"));
+                let lang = SourceLang::from_path(src);
+                let label = match lang {
+                    SourceLang::C => "CC",
+                    SourceLang::Cxx => "CXX",
+                    SourceLang::ObjC => "OBJC",
+                    SourceLang::ObjCxx => "OBJCXX",
+                };
                 let node = Node {
                     kind: NodeKind::Compile,
                     desc: format!(
-                        "{} {tag}{}",
-                        if is_c { "CC" } else { "CXX" },
+                        "{label} {tag}{}",
                         rel_str(root_dir, src)
                     ),
                     program: tc.cxx.clone(),
                     args: Args::Compile {
                         cfg: cfg.clone(),
-                        is_c,
+                        lang,
                     },
                     cwd: root_dir.to_path_buf(),
                     env: Some(tc_env.clone()),
                     inputs: vec![src.clone()],
                     outputs: vec![obj.clone()],
                     deps: edges(
-                        producer.iter().copied().chain(pch_node.filter(|_| !is_c)),
+                        producer
+                            .iter()
+                            .copied()
+                            .chain(pch_node.filter(|_| lang == SourceLang::Cxx)),
                         order_only
                             .iter()
                             .copied()
