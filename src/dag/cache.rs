@@ -49,7 +49,7 @@ struct CfgFile {
 #[derive(Serialize, Deserialize)]
 enum ArgsFile {
     Fixed(Vec<String>),
-    Compile { cfg: u32, is_c: bool },
+    Compile { cfg: u32, lang: crate::toolchain::SourceLang },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,9 +101,9 @@ impl GraphFile {
                 program: node.program.clone(),
                 args: match &node.args {
                     Args::Fixed(args) => ArgsFile::Fixed(args.clone()),
-                    Args::Compile { cfg, is_c } => ArgsFile::Compile {
+                    Args::Compile { cfg, lang } => ArgsFile::Compile {
                         cfg: cfgs.id(cfg),
-                        is_c: *is_c,
+                        lang: *lang,
                     },
                 },
                 cwd: node.cwd.clone(),
@@ -178,9 +178,9 @@ impl GraphFile {
             .map(|node| {
                 let args = match node.args {
                     ArgsFile::Fixed(args) => Args::Fixed(args),
-                    ArgsFile::Compile { cfg, is_c } => Args::Compile {
+                    ArgsFile::Compile { cfg, lang } => Args::Compile {
                         cfg: cfgs.get(cfg as usize)?.clone(),
-                        is_c,
+                        lang,
                     },
                 };
                 let env = match node.env {
