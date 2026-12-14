@@ -209,6 +209,14 @@ pub struct LinkSpec<'a> {
     pub subsystem: Option<&'a str>,
 }
 
+fn coff_suppresses_default_pdb(link_flags: &[String]) -> bool {
+    link_flags.iter().any(|flag| {
+        let lower = flag.to_ascii_lowercase();
+        let trimmed = lower.trim_start_matches(['/', '-']);
+        trimmed == "debug:none" || trimmed.starts_with("pdb:")
+    })
+}
+
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -683,6 +691,11 @@ impl Toolchain {
     pub fn side_outputs(&self, kind: Kind, name: &str, link_flags: &[String]) -> Vec<String> {
         if self.os == Os::Emscripten {
             emscripten::side_outputs(kind, name, link_flags)
+        } else if self.linker.is_some()
+            && kind != Kind::Static
+            && !coff_suppresses_default_pdb(link_flags)
+        {
+            vec![format!("{name}.pdb")]
         } else {
             Vec::new()
         }
@@ -772,7 +785,10 @@ impl Toolchain {
             &dialect.crt
         };
         flags::extend(&mut args, table[crt_index(spec.crt, spec.release)]);
-        if (self.family == Family::ClangCl || clang_windows) && !spec.release {
+        if clang_windows && spec.release {
+            flags::extend(&mut args, CLANG_WINDOWS_RELEASE_DEBUG);
+        }
+        if self.family == Family::ClangCl || clang_windows {
             flags::extend(&mut args, CODEVIEW_GHASH);
         }
         if !msvc && !matches!(self.os, Os::Windows | Os::Emscripten) {
@@ -865,15 +881,21 @@ impl Toolchain {
             }
         }
         dialect.out.push(&mut args, path_string(spec.out));
-        if !spec.release {
-            args.push(
-                match (&self.linker, self.family) {
-                    (None, _) => DRIVER_DEBUG_LINK,
-                    (Some(_), Family::Msvc) => MSVC_DEBUG_LINK,
-                    (Some(_), _) => LLD_DEBUG_LINK,
+        match (&self.linker, self.family) {
+            (None, _) if !spec.release => args.push(DRIVER_DEBUG_LINK.into()),
+            (None, _) => {}
+            (Some(_), Family::Msvc) => {
+                args.push(MSVC_DEBUG_LINK.into());
+                if spec.release {
+                    flags::extend(&mut args, COFF_RELEASE_LINK);
                 }
-                .into(),
-            );
+            }
+            (Some(_), _) => {
+                args.push(LLD_DEBUG_LINK.into());
+                if spec.release {
+                    flags::extend(&mut args, COFF_RELEASE_LINK);
+                }
+            }
         }
         args.extend(spec.objs.iter().map(|obj| path_string(obj)));
         args.extend(spec.libs.iter().map(|lib| path_string(lib)));
@@ -1123,5 +1145,94 @@ mod tests {
         if !cfg!(target_os = "macos") {
             assert!(link(None, Crt::Static).contains("-static"));
         }
+    }
+
+    #[test]
+    fn windows_release_emits_pdb_flags_and_side_output() {
+        let release_compile = |family, os| {
+            Toolchain::for_tests_on(family, os)
+                .compile_args(&CompileSpec {
+                    src: Path::new("a.cpp"),
+                    obj: Path::new("a.o"),
+                    depfile: Path::new("a.d"),
+                    lang: SourceLang::Cxx,
+                    std: "20",
+                    includes: &[],
+                    defines: &[],
+                    flags: &[],
+                    release: true,
+                    crt: Crt::Dynamic,
+                    pch: Pch::None,
+                })
+                .join(" ")
+        };
+
+        let msvc_c = release_compile(Family::Msvc, Os::Windows);
+        assert!(msvc_c.contains("/O2") && msvc_c.contains("/Z7"));
+        assert!(!msvc_c.contains("-gcodeview-ghash"));
+
+        let clang_cl_c = release_compile(Family::ClangCl, Os::Windows);
+        assert!(clang_cl_c.contains("/O2") && clang_cl_c.contains("/Z7"));
+        assert!(clang_cl_c.contains("-gcodeview-ghash"));
+
+        let clang_win_c = release_compile(Family::Clang, Os::Windows);
+        assert!(clang_win_c.contains("-O2") && clang_win_c.contains("-g"));
+        assert!(clang_win_c.contains("-gcodeview-ghash"));
+
+        let clang_linux_c = release_compile(Family::Clang, Os::Linux);
+        assert!(clang_linux_c.contains("-O2") && !clang_linux_c.contains(" -g"));
+
+        let release_link = |family, with_linker| {
+            let mut tc = Toolchain::for_tests_on(family, Os::Windows);
+            if with_linker {
+                tc.linker = Some(Linker {
+                    program: "link".into(),
+                    prefix: Vec::new(),
+                });
+            }
+            let args = tc
+                .link_args(&LinkSpec {
+                    kind: Kind::Executable,
+                    out: Path::new("app.exe"),
+                    objs: &[PathBuf::from("a.o")],
+                    libs: &[],
+                    sys_libs: &[],
+                    flags: &[],
+                    release: true,
+                    crt: Crt::Dynamic,
+                    subsystem: None,
+                })
+                .join(" ");
+            (tc, args)
+        };
+
+        let (msvc_tc, msvc_l) = release_link(Family::Msvc, true);
+        assert!(
+            msvc_l.contains("/DEBUG") && msvc_l.contains("/OPT:REF") && msvc_l.contains("/OPT:ICF"),
+            "{msvc_l}"
+        );
+        assert_eq!(
+            msvc_tc.side_outputs(Kind::Executable, "app", &[]),
+            ["app.pdb"]
+        );
+        assert_eq!(msvc_tc.side_outputs(Kind::Shared, "lib", &[]), ["lib.pdb"]);
+        assert!(msvc_tc.side_outputs(Kind::Static, "lib", &[]).is_empty());
+        assert!(msvc_tc
+            .side_outputs(Kind::Executable, "app", &["/DEBUG:NONE".into()])
+            .is_empty());
+        assert!(msvc_tc
+            .side_outputs(Kind::Executable, "app", &["-pdb:custom.pdb".into()])
+            .is_empty());
+
+        let (_, lld_l) = release_link(Family::Clang, true);
+        assert!(
+            lld_l.contains("/DEBUG:GHASH")
+                && lld_l.contains("/OPT:REF")
+                && lld_l.contains("/OPT:ICF"),
+            "{lld_l}"
+        );
+
+        let (_, driver_l) = release_link(Family::Gcc, false);
+        assert!(!driver_l.contains("-g"), "{driver_l}");
     }
 }

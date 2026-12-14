@@ -53,7 +53,7 @@ pub const MSVC_COMPILE: CompileDialect = CompileDialect {
     objc_source: &[],
     objcxx_source: &[],
     std: Opt::Joined("/std:c++"),
-    release: &["/O2", "/DNDEBUG"],
+    release: &["/O2", "/DNDEBUG", "/Z7"],
     debug: &["/Od", "/Z7"],
     crt: [&["/MD"], &["/MDd"], &["/MT"], &["/MTd"]],
 };
@@ -83,6 +83,7 @@ pub const CLANG_WINDOWS_CRT: [&[&str]; 4] = [
 pub const GNU_DEPFILE: Opt = Opt::Split("-MF");
 pub const GNU_DEPFILE_FLAGS: &[&str] = &["-MMD", "-MP"];
 
+pub const CLANG_WINDOWS_RELEASE_DEBUG: &[&str] = &["-g"];
 pub const CODEVIEW_GHASH: &[&str] = &["-gcodeview-ghash"];
 pub const PIC: &[&str] = &["-fPIC"];
 
@@ -124,6 +125,7 @@ pub const STATIC_LINK: &[&str] = &["-static"];
 
 pub const MSVC_DEBUG_LINK: &str = "/DEBUG";
 pub const LLD_DEBUG_LINK: &str = "/DEBUG:GHASH";
+pub const COFF_RELEASE_LINK: &[&str] = &["/OPT:REF", "/OPT:ICF"];
 pub const DRIVER_DEBUG_LINK: &str = "-g";
 pub const LINUX_RPATH_ORIGIN: &str = "-Wl,-rpath,$ORIGIN";
 

@@ -1478,3 +1478,37 @@ fn test_runtime_dep_builds_before_focused_clean_test_without_linking() {
         text(&second)
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_release_build_emits_and_tracks_pdb() {
+    let sandbox = Sandbox::new("release pdb");
+    sandbox.write(
+        "app/nomake.toml",
+        "[package]\nname = \"app\"\ntype = \"executable\"\n",
+    );
+    sandbox.write("app/src/main.cpp", "int main() { return 0; }\n");
+
+    let first = sandbox.nomake("app", &["build", "-r"], None);
+    if text(&first).contains("no C++ compiler found") {
+        return;
+    }
+    assert!(first.status.success(), "{}", text(&first));
+    let pdb = sandbox.root.join("app/build/x64-release/app.pdb");
+    assert!(sandbox.exists("app/build/x64-release/app.exe"));
+    assert!(
+        fs::metadata(&pdb).is_ok_and(|m| m.len() > 0),
+        "expected non-empty release PDB at {}",
+        pdb.display()
+    );
+
+    let noop = sandbox.nomake("app", &["build", "-r"], None);
+    assert!(noop.status.success(), "{}", text(&noop));
+    assert!(text(&noop).contains("no work to do"), "{}", text(&noop));
+
+    // Removing the PDB must trigger a relink to regenerate it.
+    fs::remove_file(&pdb).unwrap();
+    let relink = sandbox.nomake("app", &["build", "-r"], None);
+    assert!(relink.status.success(), "{}", text(&relink));
+    assert!(pdb.is_file(), "expected PDB to be regenerated");
+}
