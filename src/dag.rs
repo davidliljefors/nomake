@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Crt, Generate, Kind};
 use crate::scanner::{Pkg, Workspace};
 use crate::toolchain::{CompileSpec, Family, Launch, LinkSpec, Pch, SourceLang, Toolchain};
+use crate::unity::UnityState;
 use crate::util::{self, rel_str};
 use crate::Result;
 
@@ -95,6 +96,21 @@ pub struct ToolEnv {
     pub sys_includes: Vec<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub enum UnityRole {
+    /// A generated unity translation unit combining `members`.
+    Bucket {
+        pkg: String,
+        max_standalone: usize,
+        members: Vec<PathBuf>,
+    },
+    /// A source file compiled standalone while unity is enabled for `pkg` (tracks LRU recency).
+    Standalone {
+        pkg: String,
+        max_standalone: usize,
+    },
+}
+
 pub struct Node {
     pub kind: NodeKind,
     pub desc: String,
@@ -110,11 +126,12 @@ pub struct Node {
     pub rm_outputs: bool,
     /// Dependents compare the first output by content: rewriting identical bytes does not dirty them.
     pub cutoff: bool,
+    pub unity: Option<UnityRole>,
     pub hash: u64,
 }
 
 impl Node {
-    pub fn args(&self) -> Cow<'_, [String]> {
+    pub fn compile_args_for(&self, src: &Path) -> Cow<'_, [String]> {
         match &self.args {
             Args::Fixed(args) => Cow::Borrowed(args),
             Args::Compile { cfg, lang } => {
@@ -123,13 +140,17 @@ impl Node {
                     _ => Path::new(""),
                 };
                 Cow::Owned(cfg.tc.compile_args(&cfg.spec(
-                    &self.inputs[0],
+                    src,
                     &self.outputs[0],
                     depfile,
                     *lang,
                 )))
             }
         }
+    }
+
+    pub fn args(&self) -> Cow<'_, [String]> {
+        self.compile_args_for(&self.inputs[0])
     }
 
     pub fn command_line(&self) -> String {
@@ -361,6 +382,8 @@ struct Pass<'a> {
     tag: &'a str,
     reachable: &'a [bool],
     host_tools: Option<&'a HostTools>,
+    unity: &'a UnityState,
+    no_unity: bool,
 }
 
 /// Expands each `[[generate]]` step into one node per matched input. Steps may consume outputs of earlier steps.
@@ -542,6 +565,7 @@ fn step_node(
         dep_style,
         rm_outputs: false,
         cutoff: true,
+        unity: None,
         hash: 0,
     }
 }
@@ -603,9 +627,10 @@ pub fn build(
     root_dir: &Path,
     out_dir: &Path,
 ) -> Result<Graph> {
-    build_with_host(ws, tc, None, release, root_dir, out_dir)
+    build_with_host(ws, tc, None, release, root_dir, out_dir, &UnityState::default(), false)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_with_host(
     ws: &Workspace,
     tc: &Toolchain,
@@ -613,6 +638,8 @@ pub fn build_with_host(
     release: bool,
     root_dir: &Path,
     out_dir: &Path,
+    unity: &UnityState,
+    no_unity: bool,
 ) -> Result<Graph> {
     let mut acc = GraphAcc::default();
 
@@ -630,6 +657,8 @@ pub fn build_with_host(
                     tag: "[host] ",
                     reachable: &all,
                     host_tools: None,
+                    unity,
+                    no_unity,
                 },
                 &mut acc,
             )?;
@@ -654,6 +683,8 @@ pub fn build_with_host(
             tag: "",
             reachable: &reachable,
             host_tools: host_map.as_ref(),
+            unity,
+            no_unity,
         },
         &mut acc,
     )?;
@@ -728,6 +759,8 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
         out_dir,
         tag,
         reachable,
+        unity: unity_state,
+        no_unity,
         ..
     } = *pass;
     let GraphAcc {
@@ -902,6 +935,7 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                 dep_style,
                 rm_outputs: false,
                 cutoff: true,
+                unity: None,
                 hash: 0,
             };
             pch_node = Some(push(nodes, node));
@@ -909,52 +943,184 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
             pch_obj = tc.msvc_style().then_some(obj);
         }
 
-        let compiled: Vec<(Node, PathBuf)> = sources
-            .par_iter()
-            .map(|(src, producer)| {
-                let rel = if producer.is_some() || src.starts_with(&gen_dir) {
-                    format!("gen/{}", rel_str(&gen_dir, src))
-                } else {
-                    rel_str(&pkg.root, src)
-                };
-                let mut obj = out_dir.join("obj").join(&pkg.name);
-                obj.extend(rel.split('/'));
-                obj.set_extension(format!(
-                    "{}.{obj_ext}",
-                    src.extension().unwrap().to_string_lossy()
-                ));
-                let depfile = obj.with_extension(format!("{obj_ext}.d"));
+        struct CompileUnit {
+            src: PathBuf,
+            obj: PathBuf,
+            lang: SourceLang,
+            desc: String,
+            producer: Option<usize>,
+            unity: Option<UnityRole>,
+        }
+
+        let lang_info = |lang: SourceLang| -> (usize, &'static str, &'static str, &'static str) {
+            match lang {
+                SourceLang::C => (0, "CC", "c", "c"),
+                SourceLang::Cxx => (1, "CXX", "cxx", "cpp"),
+                SourceLang::ObjC => (2, "OBJC", "objc", "m"),
+                SourceLang::ObjCxx => (3, "OBJCXX", "objcxx", "mm"),
+            }
+        };
+
+        let make_direct_unit = |src: &Path, producer: Option<usize>, unity: Option<UnityRole>| -> CompileUnit {
+            let rel = if producer.is_some() || src.starts_with(&gen_dir) {
+                format!("gen/{}", rel_str(&gen_dir, src))
+            } else {
+                rel_str(&pkg.root, src)
+            };
+            let mut obj = out_dir.join("obj").join(&pkg.name);
+            obj.extend(rel.split('/'));
+            obj.set_extension(format!(
+                "{}.{obj_ext}",
+                src.extension().unwrap().to_string_lossy()
+            ));
+            let lang = SourceLang::from_path(src);
+            let (_, label, _, _) = lang_info(lang);
+            CompileUnit {
+                src: src.to_path_buf(),
+                obj,
+                lang,
+                desc: format!("{label} {tag}{}", rel_str(root_dir, src)),
+                producer,
+                unity,
+            }
+        };
+
+        let mut units: Vec<CompileUnit> = Vec::with_capacity(sources.len());
+        if pkg.unity.enabled && !no_unity {
+            let mut total_by_lang = [0usize; 4];
+            let mut cold_by_lang: [Vec<(PathBuf, String)>; 4] = Default::default();
+            for (src, producer) in &sources {
+                if producer.is_some() || src.starts_with(&gen_dir) {
+                    units.push(make_direct_unit(src, *producer, None));
+                    continue;
+                }
+                let rel = rel_str(&pkg.root, src);
+                if pkg
+                    .unity
+                    .exclude
+                    .iter()
+                    .any(|pattern| util::matches(pattern, &rel))
+                {
+                    units.push(make_direct_unit(src, None, None));
+                    continue;
+                }
                 let lang = SourceLang::from_path(src);
-                let label = match lang {
-                    SourceLang::C => "CC",
-                    SourceLang::Cxx => "CXX",
-                    SourceLang::ObjC => "OBJC",
-                    SourceLang::ObjCxx => "OBJCXX",
-                };
+                let (li, _, _, _) = lang_info(lang);
+                total_by_lang[li] += 1;
+                if unity_state.is_standalone(&pkg.name, src) {
+                    units.push(make_direct_unit(
+                        src,
+                        None,
+                        Some(UnityRole::Standalone {
+                            pkg: pkg.name.clone(),
+                            max_standalone: pkg.unity.max_standalone,
+                        }),
+                    ));
+                } else {
+                    cold_by_lang[li].push((src.clone(), rel));
+                }
+            }
+            let langs = [
+                SourceLang::C,
+                SourceLang::Cxx,
+                SourceLang::ObjC,
+                SourceLang::ObjCxx,
+            ];
+            let unity_dir = out_dir.join("unity").join(&pkg.name);
+            for (li, cold) in cold_by_lang.into_iter().enumerate() {
+                if cold.is_empty() {
+                    continue;
+                }
+                if total_by_lang[li] < 2 {
+                    for (src, _) in cold {
+                        units.push(make_direct_unit(&src, None, None));
+                    }
+                    continue;
+                }
+                let lang = langs[li];
+                let (_, label, lang_tag, ext) = lang_info(lang);
+                let num_buckets = total_by_lang[li].div_ceil(pkg.unity.batch_size.max(1));
+                let mut buckets: Vec<Vec<PathBuf>> = vec![Vec::new(); num_buckets];
+                for (src, rel) in cold {
+                    let bucket = (util::hash(rel.as_bytes()) as usize) % num_buckets;
+                    buckets[bucket].push(src);
+                }
+                for (k, mut members) in buckets.into_iter().enumerate() {
+                    if members.is_empty() {
+                        continue;
+                    }
+                    members.sort();
+                    let name = format!("unity_{lang_tag}_{k}.{ext}");
+                    let unity_file = unity_dir.join(&name);
+                    let mut text =
+                        String::from("// Auto-generated unity translation unit by nomake.\n");
+                    for member in &members {
+                        let escaped = member
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .replace('"', "\\\"");
+                        text.push_str(&format!("#include \"{escaped}\"\n"));
+                    }
+                    if crate::track::read_to_string(&unity_file).map_or(true, |old| old != text) {
+                        std::fs::create_dir_all(&unity_dir)?;
+                        std::fs::write(&unity_file, &text)?;
+                        crate::track::refresh(&unity_file);
+                    }
+                    let obj = out_dir
+                        .join("obj")
+                        .join(&pkg.name)
+                        .join("unity")
+                        .join(format!("{name}.{obj_ext}"));
+                    units.push(CompileUnit {
+                        src: unity_file,
+                        obj,
+                        lang,
+                        desc: format!(
+                            "{label} {tag}{}/{name} ({} files)",
+                            pkg.name,
+                            members.len()
+                        ),
+                        producer: None,
+                        unity: Some(UnityRole::Bucket {
+                            pkg: pkg.name.clone(),
+                            max_standalone: pkg.unity.max_standalone,
+                            members,
+                        }),
+                    });
+                }
+            }
+        } else {
+            for (src, producer) in &sources {
+                units.push(make_direct_unit(src, *producer, None));
+            }
+        }
+
+        let compiled: Vec<(Node, PathBuf)> = units
+            .into_par_iter()
+            .map(|unit| {
+                let depfile = unit.obj.with_extension(format!("{obj_ext}.d"));
+                let obj = unit.obj;
                 let node = Node {
                     kind: NodeKind::Compile,
-                    desc: format!(
-                        "{label} {tag}{}",
-                        rel_str(root_dir, src)
-                    ),
+                    desc: unit.desc,
                     program: tc.cxx.clone(),
                     args: Args::Compile {
                         cfg: cfg.clone(),
-                        lang,
+                        lang: unit.lang,
                     },
                     cwd: root_dir.to_path_buf(),
                     env: Some(tc_env.clone()),
-                    inputs: vec![src.clone()],
+                    inputs: vec![unit.src],
                     outputs: vec![obj.clone()],
                     deps: edges(
-                        producer
+                        unit.producer
                             .iter()
                             .copied()
-                            .chain(pch_node.filter(|_| lang == SourceLang::Cxx)),
+                            .chain(pch_node.filter(|_| unit.lang == SourceLang::Cxx)),
                         order_only
                             .iter()
                             .copied()
-                            .filter(|gen| Some(*gen) != *producer),
+                            .filter(|gen| Some(*gen) != unit.producer),
                     ),
                     dep_style: if tc.msvc_style() {
                         DepStyle::Msvc
@@ -963,6 +1129,7 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                     },
                     rm_outputs: false,
                     cutoff: true,
+                    unity: unit.unity,
                     hash: 0,
                 };
                 (hashed(node), obj)
@@ -1014,6 +1181,7 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                     dep_style: DepStyle::None,
                     rm_outputs: false,
                     cutoff: true,
+                    unity: None,
                     hash: 0,
                 };
                 let idx = push(nodes, node);
@@ -1046,6 +1214,7 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                     dep_style: DepStyle::None,
                     cutoff: true,
                     rm_outputs: true,
+                    unity: None,
                     hash: 0,
                 }
             } else {
@@ -1121,6 +1290,7 @@ fn emit_workspace(pass: &Pass, acc: &mut GraphAcc) -> Result<Vec<Built>> {
                     dep_style: DepStyle::None,
                     rm_outputs: false,
                     cutoff: implib,
+                    unity: None,
                     hash: 0,
                 }
             };
@@ -1361,6 +1531,8 @@ mod tests {
             false,
             &root,
             &root.join("build"),
+            &UnityState::default(),
+            false,
         )
         .unwrap();
 
@@ -1446,6 +1618,8 @@ mod tests {
             false,
             &root,
             &root.join("build"),
+            &UnityState::default(),
+            false,
         )
         .unwrap();
 

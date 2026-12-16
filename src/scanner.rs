@@ -26,6 +26,8 @@ pub struct Pkg {
     pub libs: Vec<String>,
     pub resources: Vec<PathBuf>,
     pub subsystem: Option<String>,
+    pub unity: crate::config::Unity,
+    pub unity_explicit: bool,
     pub generate: Vec<crate::config::Generate>,
     /// Indices into `Workspace::pkgs`; always lower than this package's own index.
     pub deps: Vec<usize>,
@@ -116,6 +118,21 @@ impl Workspace {
             .into_iter()
             .map(|old| remap[old].unwrap())
             .collect();
+    }
+
+    /// Applies a `[workspace] unity` default to workspace members that did not set `[build] unity`.
+    pub fn apply_workspace_unity(
+        &mut self,
+        unity: Option<&crate::config::UnityConfig>,
+        member_dirs: &[PathBuf],
+    ) {
+        let Some(cfg) = unity else { return };
+        let resolved = cfg.resolve();
+        for pkg in &mut self.pkgs {
+            if !pkg.unity_explicit && member_dirs.contains(&pkg.root) {
+                pkg.unity = resolved.clone();
+            }
+        }
     }
 }
 
@@ -396,6 +413,9 @@ fn read_manifests(
             .link(has_root_package)
             .map_err(|e| format!("{}: {e}", manifest.package.name))?;
         manifest.link(link, os)?;
+        if let Some(unity) = features.unity {
+            manifest.build.unity = Some(unity);
+        }
     }
     Ok((all, links))
 }
@@ -409,6 +429,8 @@ struct Wanted {
     /// `(member_name, kind)` asked for by root/workspace-member manifests.
     root_links: Vec<(String, Kind)>,
     links: BTreeSet<String>,
+    unity: Option<crate::config::UnityConfig>,
+    root_unity: bool,
 }
 
 impl Wanted {
@@ -420,6 +442,12 @@ impl Wanted {
                 self.root_links.push((dependent.to_string(), kind));
             }
             self.links.insert(kind.name().to_string());
+        }
+        if let Some(unity) = &dep.unity {
+            if from_root || !self.root_unity {
+                self.unity = Some(unity.clone());
+                self.root_unity |= from_root;
+            }
         }
     }
 
@@ -573,6 +601,12 @@ impl Loader<'_> {
             libs: manifest.build.libs,
             resources: resolve(&manifest.build.resources),
             subsystem: manifest.build.subsystem,
+            unity_explicit: manifest.build.unity.is_some(),
+            unity: manifest
+                .build
+                .unity
+                .as_ref()
+                .map_or_else(Default::default, |u| u.resolve()),
             generate: manifest.generate,
             deps,
             reexports,

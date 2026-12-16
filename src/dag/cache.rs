@@ -7,7 +7,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    dependents_of, Args, CompileCfg, DepStyle, Edge, Graph, Header, Node, NodeKind, Target, ToolEnv,
+    dependents_of, Args, CompileCfg, DepStyle, Edge, Graph, Header, Node, NodeKind, Target,
+    ToolEnv, UnityRole,
 };
 use crate::config::Crt;
 use crate::toolchain::Toolchain;
@@ -66,6 +67,7 @@ struct NodeFile {
     dep_style: DepStyle,
     rm_outputs: bool,
     cutoff: bool,
+    unity: Option<UnityRole>,
     hash: u64,
 }
 
@@ -114,6 +116,7 @@ impl GraphFile {
                 dep_style: node.dep_style.clone(),
                 rm_outputs: node.rm_outputs,
                 cutoff: node.cutoff,
+                unity: node.unity.clone(),
                 hash: node.hash,
             })
             .collect();
@@ -200,6 +203,7 @@ impl GraphFile {
                     dep_style: node.dep_style,
                     rm_outputs: node.rm_outputs,
                     cutoff: node.cutoff,
+                    unity: node.unity,
                     hash: node.hash,
                 })
             })

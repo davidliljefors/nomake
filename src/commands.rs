@@ -13,6 +13,7 @@ use crate::state::State;
 use crate::testrun::{self, Test};
 use crate::toolchain::{Arch, Toolchain};
 use crate::track;
+use crate::unity::UnityState;
 use crate::util;
 use crate::workspace::{self, Member, Project};
 use crate::Result;
@@ -22,6 +23,7 @@ pub struct BuildOpts {
     pub arch: Arch,
     pub jobs: Option<usize>,
     pub verbose: bool,
+    pub no_unity: bool,
     pub debug: executor::Debug,
 }
 
@@ -73,6 +75,8 @@ fn plan_ws(
     ws: &scanner::Workspace,
     arch: Arch,
     release: bool,
+    unity: &UnityState,
+    no_unity: bool,
 ) -> Result<(Toolchain, Graph)> {
     let build_root = project.root_dir.join("build");
     let tc_cfg = project.effective_toolchain(&ws.root().toolchain);
@@ -96,6 +100,8 @@ fn plan_ws(
         release,
         &project.root_dir,
         &out_dir(&project.root_dir, arch, release),
+        unity,
+        no_unity,
     )?;
     Ok((tc, graph))
 }
@@ -106,6 +112,8 @@ fn refresh_compdb_if_present(
     full_graph: Option<&Graph>,
     arch: Arch,
     release: bool,
+    unity: &UnityState,
+    no_unity: bool,
 ) -> Result<Option<u64>> {
     if !project.root_dir.join("compile_commands.json").is_file() {
         return Ok(None);
@@ -118,7 +126,7 @@ fn refresh_compdb_if_present(
     if all_roots.is_empty() {
         return Ok(None);
     }
-    let full_ws = scanner::load_project(
+    let mut full_ws = scanner::load_project(
         &project.root_dir,
         all_roots,
         all_roots,
@@ -126,7 +134,8 @@ fn refresh_compdb_if_present(
         None,
         arch.os(),
     )?;
-    let (_, graph) = plan_ws(project, &full_ws, arch, release)?;
+    full_ws.apply_workspace_unity(project.unity.as_ref(), all_roots);
+    let (_, graph) = plan_ws(project, &full_ws, arch, release, unity, no_unity)?;
     compdb::refresh(&graph, &stamp)?;
     Ok(Some(compdb::fingerprint(&graph)))
 }
@@ -142,6 +151,7 @@ fn plan_key(
     all_roots: &[PathBuf],
     active_roots: &[PathBuf],
     opts: &BuildOpts,
+    unity: &UnityState,
 ) -> u64 {
     let mut bytes = Vec::new();
     let mut put = |text: &OsStr| {
@@ -152,8 +162,11 @@ fn plan_key(
     put(OsStr::new(&format!("{}{exe:?}", env!("CARGO_PKG_VERSION"))));
     put(OsStr::new(opts.arch.name()));
     put(OsStr::new(&format!(
-        "{}{}",
-        opts.release, project.has_root_package
+        "{}{}{}{}",
+        opts.release,
+        project.has_root_package,
+        opts.no_unity,
+        unity.set_fingerprint()
     )));
     put(project.root_dir.as_os_str());
     for dir in all_roots {
@@ -172,23 +185,46 @@ fn plan_key(
     util::hash(&bytes)
 }
 
-fn execute_ws(
+enum RunOutcome {
+    Done(Built),
+    Ejected(Vec<executor::UnityEdit>, State),
+}
+
+fn apply_unity_edits(
+    dir: &Path,
+    unity: &mut UnityState,
+    edits: &[executor::UnityEdit],
+    save_if_order_changed: bool,
+) -> bool {
+    let mut set_changed = false;
+    let mut order_changed = false;
+    for edit in edits {
+        let (sc, oc) = unity.record_edited(&edit.pkg, &edit.files, edit.max_standalone);
+        set_changed |= sc;
+        order_changed |= oc;
+    }
+    if set_changed || (save_if_order_changed && order_changed) {
+        unity.save(dir);
+    }
+    set_changed
+}
+
+fn build_plan(
     project: &Project,
-    ws: scanner::Workspace,
+    ws: &scanner::Workspace,
     active_is_full: bool,
     opts: &BuildOpts,
-    start: Instant,
-    state: State,
-    key: Option<u64>,
-) -> Result<Built> {
-    let dir = out_dir(&project.root_dir, opts.arch, opts.release);
-    let (tc, graph) = plan_ws(project, &ws, opts.arch, opts.release)?;
+    unity: &UnityState,
+) -> Result<Plan> {
+    let (tc, graph) = plan_ws(project, ws, opts.arch, opts.release, unity, opts.no_unity)?;
     let compdb = refresh_compdb_if_present(
         project,
         &project.member_dirs(),
         active_is_full.then_some(&graph),
         opts.arch,
         opts.release,
+        unity,
+        opts.no_unity,
     )?;
 
     let root = ws.root();
@@ -205,23 +241,79 @@ fn execute_ws(
     } else {
         format!("{} v{}", root.name, root.version)
     };
-    let plan = Plan {
+    Ok(Plan {
         title,
         compiler: tc.cxx.file_name().unwrap().to_string_lossy().into_owned(),
         graph,
         compdb,
-    };
-    if let Some(key) = key {
-        plan_cache::save(&dir, key, &track::finish(), &plan);
-    }
-    std::thread::spawn(move || drop(ws));
-    run_plan(plan, state, opts, start)
+    })
 }
 
-fn run_plan(plan: Plan, state: State, opts: &BuildOpts, start: Instant) -> Result<Built> {
+fn execute_ws(
+    project: &Project,
+    ws: scanner::Workspace,
+    active_is_full: bool,
+    opts: &BuildOpts,
+    start: Instant,
+    state: State,
+    key: Option<u64>,
+    mut unity: UnityState,
+) -> Result<Built> {
+    let dir = out_dir(&project.root_dir, opts.arch, opts.release);
+    let plan = build_plan(project, &ws, active_is_full, opts, &unity)?;
+    let tracked_deps = key.map(|_| track::finish());
+    if let (Some(key), Some(deps)) = (key, &tracked_deps) {
+        plan_cache::save(&dir, key, deps, &plan);
+    }
+    match run_plan(plan, state, opts, start, &dir, &mut unity)? {
+        RunOutcome::Done(built) => {
+            std::thread::spawn(move || drop(ws));
+            Ok(built)
+        }
+        RunOutcome::Ejected(edits, state) => {
+            apply_unity_edits(&dir, &mut unity, &edits, true);
+            let plan = build_plan(project, &ws, active_is_full, opts, &unity)?;
+            if let Some(deps) = &tracked_deps {
+                let all_roots = project.member_dirs();
+                let active_roots: Vec<PathBuf> = ws
+                    .roots
+                    .iter()
+                    .map(|&idx| ws.pkgs[idx].root.clone())
+                    .collect();
+                let new_key = plan_key(project, &all_roots, &active_roots, opts, &unity);
+                plan_cache::save(&dir, new_key, deps, &plan);
+            }
+            std::thread::spawn(move || drop(ws));
+            match run_plan(plan, state, opts, start, &dir, &mut unity)? {
+                RunOutcome::Done(built) => Ok(built),
+                RunOutcome::Ejected(_, state) => {
+                    drop(state);
+                    bail!("internal error: unity ejection looped")
+                }
+            }
+        }
+    }
+}
+
+fn run_plan(
+    plan: Plan,
+    state: State,
+    opts: &BuildOpts,
+    start: Instant,
+    dir: &Path,
+    unity: &mut UnityState,
+) -> Result<RunOutcome> {
     let jobs = opts
         .jobs
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| count.get()));
+    let summary = executor::run(&plan.graph, &state, jobs, opts.verbose, opts.debug)?;
+    if !summary.ejected.is_empty() {
+        let count: usize = summary.ejected.iter().map(|e| e.files.len()).sum();
+        if opts.verbose || opts.debug.explain {
+            println!("nomake: unity: ejecting {count} edited file(s) from bulk build");
+        }
+        return Ok(RunOutcome::Ejected(summary.ejected, state));
+    }
     println!(
         "nomake: {} [{} {}] with {}",
         plan.title,
@@ -229,7 +321,9 @@ fn run_plan(plan: Plan, state: State, opts: &BuildOpts, start: Instant) -> Resul
         profile(opts.release),
         plan.compiler
     );
-    let summary = executor::run(&plan.graph, &state, jobs, opts.verbose, opts.debug)?;
+    if !summary.touched_standalone.is_empty() {
+        apply_unity_edits(dir, unity, &summary.touched_standalone, true);
+    }
     if !summary.ok {
         eprintln!("nomake: build failed");
     } else if summary.ran == 0 {
@@ -245,10 +339,10 @@ fn run_plan(plan: Plan, state: State, opts: &BuildOpts, start: Instant) -> Resul
     // Flush and close `.nomake_state` before the caller's build lock drops.
     drop(state);
     std::thread::spawn(move || drop(plan));
-    Ok(Built {
+    Ok(RunOutcome::Done(Built {
         ok: summary.ok,
         targets,
-    })
+    }))
 }
 
 pub fn build_roots(project: &Project, active_roots: &[PathBuf], opts: &BuildOpts) -> Result<Built> {
@@ -257,9 +351,10 @@ pub fn build_roots(project: &Project, active_roots: &[PathBuf], opts: &BuildOpts
     let all_roots = project.member_dirs();
     let active_is_full = active_roots == all_roots.as_slice();
     let dir = out_dir(&project.root_dir, opts.arch, opts.release);
-    let key = plan_key(project, &all_roots, active_roots, opts);
+    let mut unity = UnityState::load(&dir);
+    let key = plan_key(project, &all_roots, active_roots, opts, &unity);
     let (saved, state) = rayon::join(|| plan_cache::load(&dir, key), || open_state(&dir));
-    let state = state?;
+    let mut state = state?;
     if let Some(plan) = saved {
         let compdb = project.root_dir.join("compile_commands.json");
         let stamp = compdb_stamp(&project.root_dir);
@@ -267,15 +362,21 @@ pub fn build_roots(project: &Project, active_roots: &[PathBuf], opts: &BuildOpts
             || plan
                 .compdb
                 .is_some_and(|fp| compdb::stamp_matches(&stamp, fp));
-        if current {
-            return run_plan(plan, state, opts, start);
-        }
-        if active_is_full {
-            compdb::refresh(&plan.graph, &stamp)?;
-            return run_plan(plan, state, opts, start);
+        if current || active_is_full {
+            if !current && active_is_full {
+                compdb::refresh(&plan.graph, &stamp)?;
+            }
+            match run_plan(plan, state, opts, start, &dir, &mut unity)? {
+                RunOutcome::Done(built) => return Ok(built),
+                RunOutcome::Ejected(edits, returned_state) => {
+                    apply_unity_edits(&dir, &mut unity, &edits, true);
+                    state = returned_state;
+                }
+            }
         }
     }
-    let ws = scanner::load_project(
+    let new_key = plan_key(project, &all_roots, active_roots, opts, &unity);
+    let mut ws = scanner::load_project(
         &project.root_dir,
         &all_roots,
         active_roots,
@@ -283,7 +384,17 @@ pub fn build_roots(project: &Project, active_roots: &[PathBuf], opts: &BuildOpts
         None,
         opts.arch.os(),
     )?;
-    execute_ws(project, ws, active_is_full, opts, start, state, Some(key))
+    ws.apply_workspace_unity(project.unity.as_ref(), &all_roots);
+    execute_ws(
+        project,
+        ws,
+        active_is_full,
+        opts,
+        start,
+        state,
+        Some(new_key),
+        unity,
+    )
 }
 
 pub fn build(
@@ -316,6 +427,7 @@ pub fn build(
                     None,
                     opts.arch.os(),
                 )?;
+                ws.apply_workspace_unity(project.unity.as_ref(), &all_roots);
                 let items: Vec<(&str, &Path)> = ws
                     .pkgs
                     .iter()
@@ -343,7 +455,9 @@ pub fn build(
                     .map(|idx| ws.pkgs[idx].root.clone())
                     .collect();
                 ws.retain_roots(&chosen);
-                return execute_ws(project, ws, false, opts, start, state, None);
+                let dir = out_dir(&project.root_dir, opts.arch, opts.release);
+                let unity = UnityState::load(&dir);
+                return execute_ws(project, ws, false, opts, start, state, None, unity);
             }
         }
     }
@@ -381,7 +495,17 @@ pub fn build(
             None,
             opts.arch.os(),
         )?;
-        refresh_compdb_if_present(project, &all_roots, None, opts.arch, opts.release)?;
+        let dir = out_dir(&project.root_dir, opts.arch, opts.release);
+        let unity = UnityState::load(&dir);
+        refresh_compdb_if_present(
+            project,
+            &all_roots,
+            None,
+            opts.arch,
+            opts.release,
+            &unity,
+            opts.no_unity,
+        )?;
         println!("nomake: nothing to build, all packages are tests (use 'nomake test')");
         return Ok(Built {
             ok: true,
@@ -534,11 +658,15 @@ pub fn run(
 }
 
 fn clean_pkg_in_dir(cfg_dir: &Path, name: &str) -> Result<()> {
-    for sub in ["obj", "gen"] {
+    for sub in ["obj", "gen", "unity"] {
         let dir = cfg_dir.join(sub).join(name);
         if dir.is_dir() {
             fs::remove_dir_all(&dir)?;
         }
+    }
+    let mut unity = UnityState::load(cfg_dir);
+    if unity.clear_pkg(name) {
+        unity.save(cfg_dir);
     }
     let candidates = [
         name.to_string(),
@@ -684,7 +812,7 @@ pub fn compdb(project: &Project, arch: Arch, release: bool) -> Result<()> {
     if all_roots.is_empty() {
         bail!("no packages in workspace");
     }
-    let ws = scanner::load_project(
+    let mut ws = scanner::load_project(
         &project.root_dir,
         &all_roots,
         &all_roots,
@@ -692,7 +820,10 @@ pub fn compdb(project: &Project, arch: Arch, release: bool) -> Result<()> {
         None,
         arch.os(),
     )?;
-    let (_, graph) = plan_ws(project, &ws, arch, release)?;
+    ws.apply_workspace_unity(project.unity.as_ref(), &all_roots);
+    let dir = out_dir(&project.root_dir, arch, release);
+    let unity = UnityState::load(&dir);
+    let (_, graph) = plan_ws(project, &ws, arch, release, &unity, false)?;
     let count = compdb::generate(&graph, &compdb_stamp(&project.root_dir))?;
     println!("nomake: wrote compile_commands.json ({count} entries)");
     Ok(())

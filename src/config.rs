@@ -94,6 +94,8 @@ pub struct WorkspaceDef {
     pub members: Vec<String>,
     /// Default runnable member for `nomake run` and Visual Studio startup project.
     pub primary: Option<String>,
+    /// Default adaptive unity (bulk) build setting for workspace members unless overridden in their `[build]`.
+    pub unity: Option<UnityConfig>,
 }
 
 /// `[test]`: how a package of type `test` is run. It passes when it exits with 0.
@@ -163,6 +165,7 @@ pub struct TargetDependency {
     #[serde(rename = "default-features")]
     pub default_features: Option<bool>,
     pub link: Option<Kind>,
+    pub unity: Option<UnityConfig>,
 }
 
 const TARGET_NAMES: [&str; 5] = ["windows", "macos", "linux", "unix", "emscripten"];
@@ -318,6 +321,60 @@ impl Crt {
     }
 }
 
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum UnityConfig {
+    Enabled(bool),
+    Options(UnityOptions),
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UnityOptions {
+    #[serde(default = "default_unity_batch_size")]
+    pub batch_size: usize,
+    #[serde(default = "default_unity_max_standalone")]
+    pub max_standalone: usize,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+fn default_unity_batch_size() -> usize {
+    crate::unity::DEFAULT_BATCH_SIZE
+}
+
+fn default_unity_max_standalone() -> usize {
+    crate::unity::DEFAULT_MAX_STANDALONE
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unity {
+    pub enabled: bool,
+    pub batch_size: usize,
+    pub max_standalone: usize,
+    pub exclude: Vec<String>,
+}
+
+impl UnityConfig {
+    pub fn resolve(&self) -> Unity {
+        match self {
+            UnityConfig::Enabled(false) => Unity::default(),
+            UnityConfig::Enabled(true) => Unity {
+                enabled: true,
+                batch_size: crate::unity::DEFAULT_BATCH_SIZE,
+                max_standalone: crate::unity::DEFAULT_MAX_STANDALONE,
+                exclude: Vec::new(),
+            },
+            UnityConfig::Options(opts) => Unity {
+                enabled: true,
+                batch_size: opts.batch_size.max(1),
+                max_standalone: opts.max_standalone,
+                exclude: opts.exclude.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Build {
@@ -344,6 +401,8 @@ pub struct Build {
     /// Windows resource scripts (`.rc`) compiled to `.res` and linked into executables/DLLs.
     #[serde(default)]
     pub resources: Vec<String>,
+    /// Adaptive unity (bulk) builds: `true` or `{ batch_size = 8, max_standalone = 16, exclude = [...] }`.
+    pub unity: Option<UnityConfig>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -371,6 +430,8 @@ pub struct Dependency {
     pub default_features: bool,
     /// Which of the library's types to build, when it offers several; executables take no `link`.
     pub link: Option<Kind>,
+    /// Override unity (bulk) build settings for this dependency.
+    pub unity: Option<UnityConfig>,
 }
 
 fn yes() -> bool {
@@ -554,6 +615,9 @@ impl Manifest {
                     if extra.link.is_some() {
                         dep.link = extra.link;
                     }
+                    if extra.unity.is_some() {
+                        dep.unity = extra.unity.clone();
+                    }
                     dep.features.extend(extra.features.iter().cloned());
                 }
                 None => {
@@ -564,6 +628,7 @@ impl Manifest {
                         features: extra.features.clone(),
                         default_features: extra.default_features.unwrap_or(true),
                         link: extra.link,
+                        unity: extra.unity.clone(),
                     };
                     if dep.path.is_some() == dep.version.is_some() {
                         bail!(
@@ -683,6 +748,16 @@ fn add_build(base: &mut Build, extra: &Build) {
     }
     if extra.subsystem.is_some() {
         base.subsystem = extra.subsystem.clone();
+    }
+    if let Some(extra_unity) = &extra.unity {
+        match (&mut base.unity, extra_unity) {
+            (Some(UnityConfig::Options(b)), UnityConfig::Options(e)) => {
+                b.batch_size = e.batch_size;
+                b.max_standalone = e.max_standalone;
+                b.exclude.extend(e.exclude.iter().cloned());
+            }
+            _ => base.unity = Some(extra_unity.clone()),
+        }
     }
 }
 

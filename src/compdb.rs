@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::dag::{Graph, NodeKind};
+use crate::dag::{Graph, NodeKind, UnityRole};
 use crate::util;
 use crate::Result;
 
@@ -23,6 +23,11 @@ pub fn fingerprint(graph: &Graph) -> u64 {
     {
         bytes.extend(node.hash.to_le_bytes());
         bytes.extend(node.outputs[0].as_os_str().as_encoded_bytes());
+        if let Some(UnityRole::Bucket { members, .. }) = &node.unity {
+            for member in members {
+                bytes.extend(member.as_os_str().as_encoded_bytes());
+            }
+        }
     }
     for header in &graph.headers {
         bytes.extend(header.hash().to_le_bytes());
@@ -46,16 +51,30 @@ fn entry(graph: &Graph, file: &Path, program: &Path, args: &[String]) -> String 
 
 /// One JSON object per compiled source and per header, so clangd never has to guess a header's flags.
 pub fn entries(graph: &Graph) -> Vec<String> {
-    let sources = graph
+    let mut sources = Vec::new();
+    for node in graph
         .nodes
         .iter()
         .filter(|node| node.kind == NodeKind::Compile)
-        .map(|node| entry(graph, &node.inputs[0], &node.program, &node.args()));
+    {
+        if let Some(UnityRole::Bucket { members, .. }) = &node.unity {
+            for member in members {
+                sources.push(entry(
+                    graph,
+                    member,
+                    &node.program,
+                    &node.compile_args_for(member),
+                ));
+            }
+        } else {
+            sources.push(entry(graph, &node.inputs[0], &node.program, &node.args()));
+        }
+    }
     let headers = graph
         .headers
         .iter()
         .map(|header| entry(graph, &header.path, header.program(), &header.args()));
-    sources.chain(headers).collect()
+    sources.into_iter().chain(headers).collect()
 }
 
 /// Writes `compile_commands.json` into `dir`, leaving the file alone when nothing changed.

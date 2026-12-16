@@ -7,14 +7,24 @@ use std::time::UNIX_EPOCH;
 
 use rayon::prelude::*;
 
-use crate::dag::{DepStyle, Graph, Node, NodeKind};
+use crate::dag::{DepStyle, Graph, Node, NodeKind, UnityRole};
 use crate::state::{Content, State};
 use crate::util::{self, Map};
 use crate::Result;
 
+pub struct UnityEdit {
+    pub pkg: String,
+    pub max_standalone: usize,
+    pub files: Vec<PathBuf>,
+}
+
 pub struct Summary {
     pub ok: bool,
     pub ran: usize,
+    /// Cold unity-bucket member files modified since the last build that should be ejected to standalone.
+    pub ejected: Vec<UnityEdit>,
+    /// Already-standalone files modified in this build, used to bump their LRU recency.
+    pub touched_standalone: Vec<UnityEdit>,
 }
 
 fn nanos(metadata: &fs::Metadata) -> u64 {
@@ -162,9 +172,87 @@ pub fn run(
     };
     let ins = paths_of(|node| &node.inputs);
     let outs = paths_of(|node| &node.outputs);
+    let unity_members: Vec<Vec<u32>> = {
+        let lists: Vec<&[PathBuf]> = graph
+            .nodes
+            .iter()
+            .map(|node| match &node.unity {
+                Some(UnityRole::Bucket { members, .. }) => members.as_slice(),
+                _ => &[],
+            })
+            .collect();
+        pool.install(|| state.intern_lists(&lists))
+    };
     lap("paths interned");
     let stats = pool.install(|| Stats::scan(state.paths(), state.contents()));
     lap(&format!("{} files stat'ed", stats.paths.len()));
+
+    // Detect edited source files inside previously-built unity buckets so they can be ejected before compiling.
+    let mut ejected_by_pkg: std::collections::BTreeMap<String, (usize, Vec<PathBuf>)> =
+        std::collections::BTreeMap::new();
+    let mut touched_by_pkg: std::collections::BTreeMap<String, (usize, Vec<PathBuf>)> =
+        std::collections::BTreeMap::new();
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        match &node.unity {
+            Some(UnityRole::Bucket {
+                pkg,
+                max_standalone,
+                members,
+            }) if *max_standalone > 0 => {
+                if let Some(entry) = state.entry(outs[idx][0]) {
+                    for (member, &member_id) in members.iter().zip(&unity_members[idx]) {
+                        if entry.deps.contains(&member_id) && stats.stamp(member_id) > entry.inputs {
+                            ejected_by_pkg
+                                .entry(pkg.clone())
+                                .or_insert_with(|| (*max_standalone, Vec::new()))
+                                .1
+                                .push(member.clone());
+                        }
+                    }
+                }
+            }
+            Some(UnityRole::Standalone {
+                pkg,
+                max_standalone,
+            }) if *max_standalone > 0 => {
+                if let Some(entry) = state.entry(outs[idx][0]) {
+                    if stats.stamp(ins[idx][0]) > entry.inputs {
+                        touched_by_pkg
+                            .entry(pkg.clone())
+                            .or_insert_with(|| (*max_standalone, Vec::new()))
+                            .1
+                            .push(node.inputs[0].clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !ejected_by_pkg.is_empty() {
+        let ejected = ejected_by_pkg
+            .into_iter()
+            .map(|(pkg, (max_standalone, files))| UnityEdit {
+                pkg,
+                max_standalone,
+                files,
+            })
+            .collect();
+        return Ok(Summary {
+            ok: true,
+            ran: 0,
+            ejected,
+            touched_standalone: Vec::new(),
+        });
+    }
+    let touched_standalone: Vec<UnityEdit> = touched_by_pkg
+        .into_iter()
+        .map(|(pkg, (max_standalone, files))| UnityEdit {
+            pkg,
+            max_standalone,
+            files,
+        })
+        .collect();
+
     let count = graph.nodes.len();
     let mut ctx = Ctx {
         graph,
@@ -208,7 +296,12 @@ pub fn run(
     ctx.est = est;
     lap("staleness checked");
     if ctx.total.load(SeqCst) == 0 {
-        return Ok(Summary { ok: true, ran: 0 });
+        return Ok(Summary {
+            ok: true,
+            ran: 0,
+            ejected: Vec::new(),
+            touched_standalone,
+        });
     }
 
     let roots: Vec<usize> = (0..count)
@@ -225,6 +318,8 @@ pub fn run(
     Ok(Summary {
         ok: !ctx.failed.load(SeqCst),
         ran: ctx.started.load(SeqCst),
+        ejected: Vec::new(),
+        touched_standalone,
     })
 }
 

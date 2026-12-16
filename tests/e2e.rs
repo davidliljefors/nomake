@@ -1360,6 +1360,119 @@ TEST(hold_pipe) { sleep_ms(3000); }
 }
 
 #[test]
+fn adaptive_unity_build_ejects_edited_files_and_evicts_lru() {
+    let sandbox = Sandbox::new("adaptive unity");
+    sandbox.write(
+        "app/nomake.toml",
+        r#"[package]
+name = "app"
+version = "0.1.0"
+type = "executable"
+
+[build]
+unity = { batch_size = 3, max_standalone = 1, exclude = ["src/excluded.c"] }
+"#,
+    );
+    sandbox.write(
+        "app/src/main.c",
+        r#"#include <stdio.h>
+int f1(void);
+int f2(void);
+int f3(void);
+int f4(void);
+int f_excl(void);
+int main(void) {
+    printf("sum=%d\n", f1() + f2() + f3() + f4() + f_excl());
+    return 0;
+}
+"#,
+    );
+    sandbox.write("app/src/f1.c", "int f1(void) { return 1; }\n");
+    sandbox.write("app/src/f2.c", "int f2(void) { return 2; }\n");
+    sandbox.write("app/src/f3.c", "int f3(void) { return 3; }\n");
+    sandbox.write("app/src/f4.c", "int f4(void) { return 4; }\n");
+    sandbox.write("app/src/excluded.c", "int f_excl(void) { return 10; }\n");
+    for f in [
+        "app/src/main.c",
+        "app/src/f1.c",
+        "app/src/f2.c",
+        "app/src/f3.c",
+        "app/src/f4.c",
+        "app/src/excluded.c",
+    ] {
+        sandbox.age(f, 30);
+    }
+
+    // 1. First build compiles in unity buckets (plus excluded.c standalone) and runs cleanly.
+    let first = sandbox.nomake("app", &["run"], None);
+    if text(&first).contains("no C++ compiler found") {
+        return;
+    }
+    let out1 = text(&first);
+    assert!(first.status.success(), "{out1}");
+    assert!(out1.contains("sum=20"), "{out1}");
+    assert!(out1.contains("unity_c_"), "expected unity buckets:\n{out1}");
+    assert!(
+        out1.contains("CC src/excluded.c"),
+        "excluded file must compile standalone:\n{out1}"
+    );
+    assert!(
+        !out1.contains("CC src/f1.c"),
+        "cold file f1.c should be inside a unity bucket:\n{out1}"
+    );
+
+    // 2. No-op build does no work.
+    let noop = sandbox.nomake("app", &["build"], None);
+    let out_noop = text(&noop);
+    assert!(noop.status.success(), "{out_noop}");
+    assert!(out_noop.contains("no work to do"), "{out_noop}");
+
+    // 3. Edit f1.c: nomake ejects f1.c from its unity bucket into standalone mode.
+    sandbox.write("app/src/f1.c", "int f1(void) { return 100; }\n");
+    let edit1 = sandbox.nomake("app", &["run", "-v"], None);
+    let out_edit1 = text(&edit1);
+    assert!(edit1.status.success(), "{out_edit1}");
+    assert!(out_edit1.contains("sum=119"), "{out_edit1}");
+    assert!(
+        out_edit1.contains("ejecting 1 edited file(s)"),
+        "expected ejection message:\n{out_edit1}"
+    );
+    assert!(
+        out_edit1.contains("CC src/f1.c"),
+        "f1.c should now compile standalone:\n{out_edit1}"
+    );
+
+    // 4. Edit f1.c again: fast iteration — only f1.c + LINK, zero unity buckets recompiled!
+    sandbox.age("app/src/f1.c", 10);
+    std::thread::sleep(Duration::from_millis(20));
+    sandbox.write("app/src/f1.c", "int f1(void) { return 200; }\n");
+    let edit2 = sandbox.nomake("app", &["run"], None);
+    let out_edit2 = text(&edit2);
+    assert!(edit2.status.success(), "{out_edit2}");
+    assert!(out_edit2.contains("sum=219"), "{out_edit2}");
+    assert!(out_edit2.contains("CC src/f1.c"), "{out_edit2}");
+    assert!(
+        !out_edit2.contains("unity_c_"),
+        "second edit to standalone f1.c must not rebuild any unity bucket:\n{out_edit2}"
+    );
+
+    // 5. Edit f2.c with max_standalone = 1: f2.c is ejected and f1.c folds back into its bucket.
+    sandbox.write("app/src/f2.c", "int f2(void) { return 20; }\n");
+    let edit3 = sandbox.nomake("app", &["run"], None);
+    let out_edit3 = text(&edit3);
+    assert!(edit3.status.success(), "{out_edit3}");
+    assert!(out_edit3.contains("sum=237"), "{out_edit3}");
+    assert!(out_edit3.contains("CC src/f2.c"), "{out_edit3}");
+    assert!(!out_edit3.contains("CC src/f1.c"), "{out_edit3}");
+
+    // 6. compile_commands.json lists real source files, not only unity files.
+    let compdb = sandbox.nomake("app", &["compdb"], None);
+    assert!(compdb.status.success(), "{}", text(&compdb));
+    let db_text = fs::read_to_string(sandbox.root.join("app/compile_commands.json")).unwrap();
+    assert!(db_text.contains("f1.c") && db_text.contains("f3.c"), "{db_text}");
+}
+
+#[test]
 fn test_runtime_dep_builds_before_focused_clean_test_without_linking() {
     let sandbox = Sandbox::new("test runtime dep");
     sandbox.write("ws/nomake.toml", "[workspace]\nmembers = [\"suite\"]\n");

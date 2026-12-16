@@ -15,6 +15,7 @@ mod state;
 mod testrun;
 mod toolchain;
 mod track;
+mod unity;
 mod util;
 mod vs;
 mod workspace;
@@ -53,6 +54,7 @@ OPTIONS:
     -w, --workspace     Operate on the whole workspace
     -j, --jobs N        Parallel jobs (default: all cores)
     -v, --verbose       Print executed commands
+    --no-unity          Disable unity (bulk) builds
     -d explain          Explain why targets rebuild
     -d stats            Print phase timing
     -y, --yes           Accept defaults in init
@@ -67,6 +69,7 @@ struct Args {
     workspace: bool,
     jobs: Option<usize>,
     verbose: bool,
+    no_unity: bool,
     debug: executor::Debug,
     yes: bool,
     kind: Option<Kind>,
@@ -104,6 +107,7 @@ fn parse(argv: Vec<String>) -> Result<Args> {
             }
             "-r" | "--release" => args.release = true,
             "-v" | "--verbose" => args.verbose = true,
+            "--no-unity" => args.no_unity = true,
             "-y" | "--yes" => args.yes = true,
             "-d" => match remaining.next().as_deref() {
                 Some("explain") => args.debug.explain = true,
@@ -214,6 +218,7 @@ fn real_main() -> Result<i32> {
         arch,
         jobs: args.jobs,
         verbose: args.verbose,
+        no_unity: args.no_unity,
         debug: args.debug,
     };
     match command.as_str() {

@@ -49,6 +49,7 @@ For an existing project, run `nomake init`.
 | `-w`, `--workspace` | Operate on the whole workspace (from inside a member directory) |
 | `-j`, `--jobs N` | Parallel jobs (default: all cores) |
 | `-v`, `--verbose` | Print executed commands |
+| `--no-unity` | Disable unity (bulk) builds |
 | `-d explain` | Print why targets rebuild |
 | `-d stats` | Print phase timing |
 | `-V`, `--version` | Print version |
@@ -87,6 +88,7 @@ libs = ["user32"]
 crt = "dynamic"                 # dynamic (default) | static
 subsystem = "console"           # console | windows (MSVC/lld-link)
 pch = "src/pch.h"               # precompiled header (clang++, cl, clang-cl)
+unity = true                    # or { batch_size = 8, max_standalone = 16, exclude = [...] }
 
 [toolchain]
 cxx = "clang++"

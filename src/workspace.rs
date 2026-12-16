@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::config::{Kind, Manifest, Os, TestConfig, Toolchain, WorkspaceDef};
+use crate::config::{Kind, Manifest, Os, TestConfig, Toolchain, UnityConfig, WorkspaceDef};
 use crate::util::{self, absolute, rel_str};
 use crate::Result;
 
@@ -36,6 +36,7 @@ pub struct Project {
     pub is_workspace: bool,
     pub has_root_package: bool,
     pub toolchain: Toolchain,
+    pub unity: Option<UnityConfig>,
     pub members: Vec<Member>,
     pub default_member: Option<usize>,
     pub primary: Option<usize>,
@@ -208,6 +209,7 @@ fn load_workspace(
         is_workspace: true,
         has_root_package,
         toolchain,
+        unity: def.unity,
         members,
         default_member,
         primary,
@@ -278,6 +280,7 @@ impl Project {
                     is_workspace: false,
                     has_root_package: true,
                     toolchain: pkg.toolchain,
+                    unity: None,
                     members: vec![member],
                     default_member: Some(0),
                     primary: None,
