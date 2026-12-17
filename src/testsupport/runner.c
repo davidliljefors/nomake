@@ -125,9 +125,12 @@ static void on_signal(int sig) {
 
 static void install_crash_handlers(void) {
 #ifdef _WIN32
+    SetEnvironmentVariableA("NOMAKE_TEST", "1");
     AddVectoredExceptionHandler(1, on_exception);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     _set_error_mode(_OUT_TO_STDERR);
+#else
+    setenv("NOMAKE_TEST", "1", 0);
 #endif
 #if !defined(__EMSCRIPTEN__)
     signal(SIGABRT, on_signal);
