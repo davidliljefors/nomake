@@ -8,6 +8,7 @@ use crate::config::Kind;
 use crate::dag::{self, Graph, Target};
 use crate::executor;
 use crate::plan_cache::{self, Plan};
+use crate::progress;
 use crate::scanner;
 use crate::state::State;
 use crate::testrun::{self, Test};
@@ -106,6 +107,84 @@ fn plan_ws(
     Ok((tc, graph))
 }
 
+fn load_compdb_ws_and_tc(
+    project: &Project,
+    all_roots: &[PathBuf],
+    arch: Arch,
+) -> Result<(scanner::Workspace, Toolchain)> {
+    let build_root = project.root_dir.join("build");
+    let (mut ws, mut tc) = if project.is_workspace {
+        let (ws_res, tc_res) = rayon::join(
+            || {
+                scanner::load_project(
+                    &project.root_dir,
+                    all_roots,
+                    all_roots,
+                    project.has_root_package,
+                    None,
+                    arch.os(),
+                )
+            },
+            || Toolchain::detect(&project.toolchain, arch, &build_root),
+        );
+        (ws_res?, tc_res?)
+    } else {
+        let ws = scanner::load_project(
+            &project.root_dir,
+            all_roots,
+            all_roots,
+            project.has_root_package,
+            None,
+            arch.os(),
+        )?;
+        let tc_cfg = project.effective_toolchain(&ws.root().toolchain);
+        let tc = Toolchain::detect(&tc_cfg, arch, &build_root)?;
+        (ws, tc)
+    };
+    if project.is_workspace {
+        let eff_tc = project.effective_toolchain(&ws.root().toolchain);
+        if eff_tc.cxx != project.toolchain.cxx || eff_tc.ar != project.toolchain.ar {
+            tc = Toolchain::detect(&eff_tc, arch, &build_root)?;
+        }
+    }
+    ws.apply_workspace_unity(project.unity.as_ref(), all_roots);
+    Ok((ws, tc))
+}
+
+fn plan_ws_for_compdb(
+    project: &Project,
+    ws: &scanner::Workspace,
+    tc: &Toolchain,
+    arch: Arch,
+    release: bool,
+    unity: &UnityState,
+    no_unity: bool,
+) -> Result<Graph> {
+    let build_root = project.root_dir.join("build");
+    let host = if arch != Arch::host() {
+        let tools = dag::tool_roots(ws);
+        if tools.is_empty() {
+            None
+        } else {
+            let host_ws = scanner::load_host_tools(&project.root_dir, &tools)?;
+            let host_tc = Toolchain::detect_host(&project.toolchain, &build_root)?;
+            Some((host_ws, host_tc))
+        }
+    } else {
+        None
+    };
+    dag::build_for_compdb(
+        ws,
+        tc,
+        host.as_ref().map(|(ws, tc)| (ws, tc)),
+        release,
+        &project.root_dir,
+        &out_dir(&project.root_dir, arch, release),
+        unity,
+        no_unity,
+    )
+}
+
 fn refresh_compdb_if_present(
     project: &Project,
     all_roots: &[PathBuf],
@@ -126,23 +205,80 @@ fn refresh_compdb_if_present(
     if all_roots.is_empty() {
         return Ok(None);
     }
-    let mut full_ws = scanner::load_project(
-        &project.root_dir,
-        all_roots,
-        all_roots,
-        project.has_root_package,
-        None,
-        arch.os(),
-    )?;
-    full_ws.apply_workspace_unity(project.unity.as_ref(), all_roots);
-    let (_, graph) = plan_ws(project, &full_ws, arch, release, unity, no_unity)?;
+    let (full_ws, tc) = load_compdb_ws_and_tc(project, all_roots, arch)?;
+    let graph = plan_ws_for_compdb(project, &full_ws, &tc, arch, release, unity, no_unity)?;
     compdb::refresh(&graph, &stamp)?;
-    Ok(Some(compdb::fingerprint(&graph)))
+    let fp = compdb::fingerprint(&graph);
+    std::thread::spawn(move || drop((full_ws, graph)));
+    Ok(Some(fp))
 }
 
 fn open_state(dir: &Path) -> Result<State> {
     fs::create_dir_all(dir)?;
     State::open(&dir.join(".nomake_state"))
+}
+
+fn hash_common_inputs(
+    bytes: &mut Vec<u8>,
+    root_dir: &Path,
+    arch: Arch,
+    release: bool,
+    no_unity: bool,
+    unity: &UnityState,
+) {
+    let mut put = |text: &OsStr| {
+        bytes.extend(text.as_encoded_bytes());
+        bytes.push(0);
+    };
+    let exe = std::env::current_exe().and_then(|exe| fs::metadata(exe)?.modified());
+    put(OsStr::new(&format!("{}{exe:?}", env!("CARGO_PKG_VERSION"))));
+    put(OsStr::new(arch.name()));
+    put(OsStr::new(&format!(
+        "{release}{no_unity}{}",
+        unity.set_fingerprint()
+    )));
+    put(root_dir.as_os_str());
+    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    vars.sort();
+    for (name, value) in &vars {
+        put(name);
+        put(value);
+    }
+}
+
+fn hash_common_plan_inputs(
+    bytes: &mut Vec<u8>,
+    root_dir: &Path,
+    opts: &BuildOpts,
+    unity: &UnityState,
+) {
+    hash_common_inputs(
+        bytes,
+        root_dir,
+        opts.arch,
+        opts.release,
+        opts.no_unity,
+        unity,
+    );
+}
+
+fn compdb_cache_key(root_dir: &Path, arch: Arch, release: bool, unity: &UnityState) -> u64 {
+    let mut bytes = Vec::new();
+    hash_common_inputs(&mut bytes, root_dir, arch, release, false, unity);
+    util::hash(&bytes)
+}
+
+pub fn try_fast_compdb(cwd: &Path, arch: Arch, release: bool) -> Result<Option<usize>> {
+    let Some(root_dir) = workspace::find_root_dir(cwd)? else {
+        return Ok(None);
+    };
+    if !root_dir.join("compile_commands.json").is_file() {
+        return Ok(None);
+    }
+    let dir = out_dir(&root_dir, arch, release);
+    let unity = UnityState::load(&dir);
+    let key = compdb_cache_key(&root_dir, arch, release, &unity);
+    Ok(compdb::load_cached(&dir, key, &compdb_stamp(&root_dir)))
 }
 
 /// Everything a plan depends on besides the files `track` watches.
@@ -154,21 +290,12 @@ fn plan_key(
     unity: &UnityState,
 ) -> u64 {
     let mut bytes = Vec::new();
+    hash_common_plan_inputs(&mut bytes, &project.root_dir, opts, unity);
     let mut put = |text: &OsStr| {
         bytes.extend(text.as_encoded_bytes());
         bytes.push(0);
     };
-    let exe = std::env::current_exe().and_then(|exe| fs::metadata(exe)?.modified());
-    put(OsStr::new(&format!("{}{exe:?}", env!("CARGO_PKG_VERSION"))));
-    put(OsStr::new(opts.arch.name()));
-    put(OsStr::new(&format!(
-        "{}{}{}{}",
-        opts.release,
-        project.has_root_package,
-        opts.no_unity,
-        unity.set_fingerprint()
-    )));
-    put(project.root_dir.as_os_str());
+    put(OsStr::new(&format!("{}", project.has_root_package)));
     for dir in all_roots {
         put(dir.as_os_str());
     }
@@ -176,13 +303,34 @@ fn plan_key(
     for dir in active_roots {
         put(dir.as_os_str());
     }
-    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    vars.sort();
-    for (name, value) in &vars {
-        put(name);
-        put(value);
-    }
     util::hash(&bytes)
+}
+
+fn fast_plan_key(
+    root_dir: &Path,
+    cwd: &Path,
+    selectors: &[String],
+    workspace_flag: bool,
+    opts: &BuildOpts,
+    unity: &UnityState,
+) -> u64 {
+    let mut bytes = Vec::new();
+    hash_common_plan_inputs(&mut bytes, root_dir, opts, unity);
+    let mut put = |text: &OsStr| {
+        bytes.extend(text.as_encoded_bytes());
+        bytes.push(0);
+    };
+    put(cwd.as_os_str());
+    put(OsStr::new(&format!("{workspace_flag}")));
+    for sel in selectors {
+        put(OsStr::new(sel));
+    }
+    let h = util::hash(&bytes);
+    if h == 0 {
+        1
+    } else {
+        h
+    }
 }
 
 enum RunOutcome {
@@ -257,13 +405,16 @@ fn execute_ws(
     start: Instant,
     state: State,
     key: Option<u64>,
+    fast_inputs: Option<(&Path, &[String], bool)>,
     mut unity: UnityState,
 ) -> Result<Built> {
     let dir = out_dir(&project.root_dir, opts.arch, opts.release);
     let plan = build_plan(project, &ws, active_is_full, opts, &unity)?;
     let tracked_deps = key.map(|_| track::finish());
+    let fast_key = fast_inputs
+        .map(|(cwd, sels, ws_flag)| fast_plan_key(&project.root_dir, cwd, sels, ws_flag, opts, &unity));
     if let (Some(key), Some(deps)) = (key, &tracked_deps) {
-        plan_cache::save(&dir, key, deps, &plan);
+        plan_cache::save(&dir, key, fast_key, deps, &plan);
     }
     match run_plan(plan, state, opts, start, &dir, &mut unity)? {
         RunOutcome::Done(built) => {
@@ -281,7 +432,10 @@ fn execute_ws(
                     .map(|&idx| ws.pkgs[idx].root.clone())
                     .collect();
                 let new_key = plan_key(project, &all_roots, &active_roots, opts, &unity);
-                plan_cache::save(&dir, new_key, deps, &plan);
+                let new_fast_key = fast_inputs.map(|(cwd, sels, ws_flag)| {
+                    fast_plan_key(&project.root_dir, cwd, sels, ws_flag, opts, &unity)
+                });
+                plan_cache::save(&dir, new_key, new_fast_key, deps, &plan);
             }
             std::thread::spawn(move || drop(ws));
             match run_plan(plan, state, opts, start, &dir, &mut unity)? {
@@ -314,25 +468,20 @@ fn run_plan(
         }
         return Ok(RunOutcome::Ejected(summary.ejected, state));
     }
-    println!(
-        "nomake: {} [{} {}] with {}",
-        plan.title,
-        opts.arch.name(),
-        profile(opts.release),
-        plan.compiler
-    );
+    let mode = progress::Mode::detect(opts.verbose);
     if !summary.touched_standalone.is_empty() {
         apply_unity_edits(dir, unity, &summary.touched_standalone, true);
     }
     if !summary.ok {
-        eprintln!("nomake: build failed");
-    } else if summary.ran == 0 {
-        println!("nomake: no work to do");
+        progress::print_failed(mode);
     } else {
-        println!(
-            "nomake: finished {} steps in {:.2?}",
+        progress::print_finished(
+            mode,
+            profile(opts.release),
+            opts.arch.name(),
+            &plan.compiler,
             summary.ran,
-            start.elapsed()
+            start.elapsed(),
         );
     }
     let targets = plan.graph.targets.clone();
@@ -345,7 +494,57 @@ fn run_plan(
     }))
 }
 
+pub fn try_fast_build(
+    cwd: &Path,
+    selectors: &[String],
+    workspace_flag: bool,
+    opts: &BuildOpts,
+) -> Result<Option<Built>> {
+    let start = Instant::now();
+    let Some(root_dir) = workspace::find_root_dir(cwd)? else {
+        return Ok(None);
+    };
+    let dir = out_dir(&root_dir, opts.arch, opts.release);
+    if !plan_cache::has_plan(&dir) {
+        return Ok(None);
+    }
+    let _lock = lock_build(&root_dir)?;
+    let mut unity = UnityState::load(&dir);
+    let fk = fast_plan_key(&root_dir, cwd, selectors, workspace_flag, opts, &unity);
+    let (saved, state) = rayon::join(|| plan_cache::load_fast(&dir, fk), || open_state(&dir));
+    let state = state?;
+    let Some(plan) = saved else {
+        return Ok(None);
+    };
+    let compdb = root_dir.join("compile_commands.json");
+    let stamp = compdb_stamp(&root_dir);
+    if compdb.is_file()
+        && !plan
+            .compdb
+            .is_some_and(|fp| compdb::stamp_matches(&stamp, fp))
+    {
+        return Ok(None);
+    }
+    match run_plan(plan, state, opts, start, &dir, &mut unity)? {
+        RunOutcome::Done(built) => Ok(Some(built)),
+        RunOutcome::Ejected(edits, returned_state) => {
+            apply_unity_edits(&dir, &mut unity, &edits, true);
+            drop(returned_state);
+            Ok(None)
+        }
+    }
+}
+
 pub fn build_roots(project: &Project, active_roots: &[PathBuf], opts: &BuildOpts) -> Result<Built> {
+    build_roots_with_fast_inputs(project, active_roots, opts, None)
+}
+
+fn build_roots_with_fast_inputs(
+    project: &Project,
+    active_roots: &[PathBuf],
+    opts: &BuildOpts,
+    fast_inputs: Option<(&Path, &[String], bool)>,
+) -> Result<Built> {
     let start = Instant::now();
     let _lock = lock_build(&project.root_dir)?;
     let all_roots = project.member_dirs();
@@ -393,6 +592,7 @@ pub fn build_roots(project: &Project, active_roots: &[PathBuf], opts: &BuildOpts
         start,
         state,
         Some(new_key),
+        fast_inputs,
         unity,
     )
 }
@@ -408,7 +608,12 @@ pub fn build(
         match project.select(cwd, selectors) {
             Ok(members) => {
                 let roots: Vec<PathBuf> = members.into_iter().map(|m| m.dir.clone()).collect();
-                return build_roots(project, &roots, opts);
+                return build_roots_with_fast_inputs(
+                    project,
+                    &roots,
+                    opts,
+                    Some((cwd, selectors, workspace_flag)),
+                );
             }
             Err(err) if err.to_string().starts_with("ambiguous package selector") => {
                 return Err(err);
@@ -457,7 +662,7 @@ pub fn build(
                 ws.retain_roots(&chosen);
                 let dir = out_dir(&project.root_dir, opts.arch, opts.release);
                 let unity = UnityState::load(&dir);
-                return execute_ws(project, ws, false, opts, start, state, None, unity);
+                return execute_ws(project, ws, false, opts, start, state, None, None, unity);
             }
         }
     }
@@ -512,7 +717,12 @@ pub fn build(
             targets: Vec::new(),
         });
     }
-    build_roots(project, &active_roots, opts)
+    build_roots_with_fast_inputs(
+        project,
+        &active_roots,
+        opts,
+        Some((cwd, selectors, workspace_flag)),
+    )
 }
 
 pub fn test(
@@ -657,7 +867,7 @@ pub fn run(
     Ok(status.code().unwrap_or(1))
 }
 
-fn clean_pkg_in_dir(cfg_dir: &Path, name: &str) -> Result<()> {
+fn clean_pkg_in_dir(cfg_dir: &Path, name: &str, output_subdir: Option<&str>) -> Result<()> {
     for sub in ["obj", "gen", "unity"] {
         let dir = cfg_dir.join(sub).join(name);
         if dir.is_dir() {
@@ -685,15 +895,22 @@ fn clean_pkg_in_dir(cfg_dir: &Path, name: &str) -> Result<()> {
         format!("{name}.data"),
         format!("{name}.wasm.map"),
     ];
-    for file in candidates {
-        let path = cfg_dir.join(file);
-        if path.is_file() {
-            fs::remove_file(&path)?;
+    let artifact_dir = dag::pkg_out_dir(cfg_dir, output_subdir);
+    let mut dirs = vec![artifact_dir];
+    if dirs[0] != cfg_dir {
+        dirs.push(cfg_dir.to_path_buf());
+    }
+    for file in &candidates {
+        for dir in &dirs {
+            let path = dir.join(file);
+            if path.is_file() {
+                fs::remove_file(&path)?;
+            }
         }
     }
     let host_dir = cfg_dir.join("host");
     if host_dir.is_dir() {
-        clean_pkg_in_dir(&host_dir, name)?;
+        clean_pkg_in_dir(&host_dir, name, output_subdir)?;
     }
     Ok(())
 }
@@ -708,8 +925,11 @@ pub fn clean(
     let build_dir = project.root_dir.join("build");
     if !selectors.is_empty() {
         let target_os = config.map_or(crate::config::Os::host(), |(arch, _)| arch.os());
-        let names: Vec<String> = match project.select(cwd, selectors) {
-            Ok(members) => members.into_iter().map(|m| m.name.clone()).collect(),
+        let targets: Vec<(String, Option<String>)> = match project.select(cwd, selectors) {
+            Ok(members) => members
+                .into_iter()
+                .map(|m| (m.name.clone(), m.output_subdir.clone()))
+                .collect(),
             Err(err) if err.to_string().starts_with("ambiguous package selector") => {
                 return Err(err);
             }
@@ -737,7 +957,7 @@ pub fn clean(
                 ) {
                     Ok(indices) => indices
                         .into_iter()
-                        .map(|idx| ws.pkgs[idx].name.clone())
+                        .map(|idx| (ws.pkgs[idx].name.clone(), ws.pkgs[idx].output_subdir.clone()))
                         .collect(),
                     Err(dep_err)
                         if dep_err
@@ -761,12 +981,13 @@ pub fn clean(
             };
             for cfg_dir in cfg_dirs {
                 if cfg_dir.is_dir() {
-                    for name in &names {
-                        clean_pkg_in_dir(&cfg_dir, name)?;
+                    for (name, output_subdir) in &targets {
+                        clean_pkg_in_dir(&cfg_dir, name, output_subdir.as_deref())?;
                     }
                 }
             }
         }
+        let names: Vec<&str> = targets.iter().map(|(name, _)| name.as_str()).collect();
         println!("nomake: cleaned {}", names.join(", "));
         return Ok(());
     }
@@ -812,20 +1033,21 @@ pub fn compdb(project: &Project, arch: Arch, release: bool) -> Result<()> {
     if all_roots.is_empty() {
         bail!("no packages in workspace");
     }
-    let mut ws = scanner::load_project(
-        &project.root_dir,
-        &all_roots,
-        &all_roots,
-        project.has_root_package,
-        None,
-        arch.os(),
-    )?;
-    ws.apply_workspace_unity(project.unity.as_ref(), &all_roots);
+    let (ws, tc) = load_compdb_ws_and_tc(project, &all_roots, arch)?;
     let dir = out_dir(&project.root_dir, arch, release);
     let unity = UnityState::load(&dir);
-    let (_, graph) = plan_ws(project, &ws, arch, release, &unity, false)?;
-    let count = compdb::generate(&graph, &compdb_stamp(&project.root_dir))?;
+    let graph = plan_ws_for_compdb(project, &ws, &tc, arch, release, &unity, false)?;
+    let (count, fp) = compdb::generate_tracked(&graph, &compdb_stamp(&project.root_dir))?;
+    let deps = track::finish();
+    compdb::save_cache(
+        &dir,
+        compdb_cache_key(&project.root_dir, arch, release, &unity),
+        fp,
+        count,
+        &deps,
+    );
     println!("nomake: wrote compile_commands.json ({count} entries)");
+    std::thread::spawn(move || drop((ws, graph)));
     Ok(())
 }
 

@@ -96,6 +96,35 @@ pub struct WorkspaceDef {
     pub primary: Option<String>,
     /// Default adaptive unity (bulk) build setting for workspace members unless overridden in their `[build]`.
     pub unity: Option<UnityConfig>,
+    /// Shared dependencies inherited by workspace members via `workspace = true`.
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, WorkspaceDependency>,
+}
+
+/// An entry in `[workspace.dependencies]`.
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceDependency {
+    pub path: Option<String>,
+    pub version: Option<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default = "yes", rename = "default-features")]
+    pub default_features: bool,
+    pub link: Option<DepLink>,
+    pub unity: Option<UnityConfig>,
+}
+
+impl WorkspaceDef {
+    pub fn check(&self) -> Result<()> {
+        for (key, dep) in &self.dependencies {
+            if dep.path.is_some() == dep.version.is_some() {
+                bail!("[workspace.dependencies] '{key}' needs exactly one of path and version");
+            }
+            check_dep_link(&format!("[workspace.dependencies] '{key}'"), dep.link)?;
+        }
+        Ok(())
+    }
 }
 
 /// `[test]`: how a package of type `test` is run. It passes when it exits with 0.
@@ -159,12 +188,13 @@ pub struct Target {
 pub struct TargetDependency {
     pub path: Option<String>,
     pub version: Option<String>,
+    pub workspace: Option<bool>,
     pub public: Option<bool>,
     #[serde(default)]
     pub features: Vec<String>,
     #[serde(rename = "default-features")]
     pub default_features: Option<bool>,
-    pub link: Option<Kind>,
+    pub link: Option<DepLink>,
     pub unity: Option<UnityConfig>,
 }
 
@@ -259,7 +289,7 @@ impl Package {
         self.types.list() == [Kind::Test]
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         let kinds = self.types.list();
         let libraries = kinds.iter().all(|kind| !kind.is_program());
         let unique = kinds
@@ -403,6 +433,66 @@ pub struct Build {
     pub resources: Vec<String>,
     /// Adaptive unity (bulk) builds: `true` or `{ batch_size = 8, max_standalone = 16, exclude = [...] }`.
     pub unity: Option<UnityConfig>,
+    /// Optional subdirectory inside `build/<arch>-<profile>/` for this package's output artifact.
+    /// Defaults to `"tests"` for `type = "test"` unless explicitly set (use `""` for build root).
+    pub output_subdir: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(untagged)]
+pub enum DepLink {
+    Bool(bool),
+    Kind(Kind),
+}
+
+impl DepLink {
+    pub fn is_unlinked(self) -> bool {
+        matches!(self, DepLink::Bool(false))
+    }
+
+    pub fn kind(self) -> Option<Kind> {
+        match self {
+            DepLink::Kind(k) => Some(k),
+            DepLink::Bool(_) => None,
+        }
+    }
+}
+
+pub fn check_output_subdir(sub: &str) -> Result<()> {
+    if Path::new(sub).is_absolute()
+        || Path::new(sub).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        bail!("output_subdir '{sub}' must be a relative path without '..'");
+    }
+    Ok(())
+}
+
+pub fn effective_output_subdir(kind: Kind, explicit: Option<&str>) -> Option<String> {
+    match explicit {
+        Some(s) => {
+            let normalized = s.replace('\\', "/");
+            let trimmed = normalized.trim_matches('/');
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None if kind == Kind::Test => Some("tests".to_string()),
+        None => None,
+    }
+}
+
+fn check_dep_link(label: &str, link: Option<DepLink>) -> Result<()> {
+    if matches!(link, Some(DepLink::Bool(true)))
+        || matches!(link, Some(DepLink::Kind(k)) if k.is_program())
+    {
+        bail!("{label}: link must be \"static\", \"shared\" or false");
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -415,10 +505,13 @@ pub struct Toolchain {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dependency {
-    /// A folder, relative to this package. Exactly one of `path` and `version` is set.
+    /// A folder, relative to this package. Exactly one of `path`, `version` and `workspace` is set.
     pub path: Option<String>,
     /// A version (or version prefix) of a package from the registry.
     pub version: Option<String>,
+    /// Resolve this dependency from the enclosing `[workspace]` members or `[workspace.dependencies]`.
+    #[serde(default)]
+    pub workspace: bool,
     /// Re-exports this dependency's headers and defines to whoever depends on this package.
     #[serde(default)]
     pub public: bool,
@@ -426,12 +519,22 @@ pub struct Dependency {
     #[serde(default)]
     pub features: Vec<String>,
     /// `false` leaves out the dependency's default features.
-    #[serde(default = "yes", rename = "default-features")]
-    pub default_features: bool,
-    /// Which of the library's types to build, when it offers several; executables take no `link`.
-    pub link: Option<Kind>,
+    #[serde(default, rename = "default-features")]
+    pub default_features: Option<bool>,
+    /// Which of the library's types to build, when it offers several, or `false` for build-only (no link/include).
+    pub link: Option<DepLink>,
     /// Override unity (bulk) build settings for this dependency.
     pub unity: Option<UnityConfig>,
+}
+
+impl Dependency {
+    pub fn default_features(&self) -> bool {
+        self.default_features.unwrap_or(true)
+    }
+
+    pub fn is_unlinked(&self) -> bool {
+        self.link.is_some_and(DepLink::is_unlinked)
+    }
 }
 
 fn yes() -> bool {
@@ -447,7 +550,7 @@ pub struct Source {
 }
 
 impl Source {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if self.rev.len() != 40 || !self.rev.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!(
                 "[source] rev must be a full 40-character commit hash, not '{}'",
@@ -488,7 +591,7 @@ impl Generate {
         }
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         match (&self.tool, self.command.is_empty()) {
             (Some(_), false) => bail!("[[generate]] takes either `tool` or `command`, not both"),
             (None, true) => bail!("[[generate]] needs `tool` or `command`"),
@@ -511,23 +614,44 @@ impl Generate {
 }
 
 impl Manifest {
-    pub fn load(path: &Path) -> Result<Manifest> {
-        let text = crate::track::read_to_string(path)?;
+    pub fn from_str(text: &str, path: &Path) -> Result<Manifest> {
         let manifest: Manifest =
-            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            toml::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
         manifest
             .check()
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(manifest)
     }
 
-    /// Loads the manifest as it applies to `os`, with its target tables merged in.
-    pub fn load_resolved(path: &Path, os: Os) -> Result<Manifest> {
-        let mut manifest = Manifest::load(path)?;
+    pub fn from_str_resolved_with_target_deps(
+        text: &str,
+        path: &Path,
+        os: Os,
+    ) -> Result<(Manifest, bool)> {
+        let mut manifest = Manifest::from_str(text, path)?;
+        let has_target_deps = manifest
+            .target
+            .values()
+            .any(|target| !target.dependencies.is_empty());
         manifest
             .resolve(os.name())
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(manifest)
+        Ok((manifest, has_target_deps))
+    }
+
+    pub fn from_str_resolved(text: &str, path: &Path, os: Os) -> Result<Manifest> {
+        Self::from_str_resolved_with_target_deps(text, path, os).map(|(manifest, _)| manifest)
+    }
+
+    pub fn load(path: &Path) -> Result<Manifest> {
+        let text = crate::track::read_to_string(path)?;
+        Manifest::from_str(&text, path)
+    }
+
+    /// Loads the manifest as it applies to `os`, with its target tables merged in.
+    pub fn load_resolved(path: &Path, os: Os) -> Result<Manifest> {
+        let text = crate::track::read_to_string(path)?;
+        Manifest::from_str_resolved(&text, path, os)
     }
 
     /// Merges the `unix` table (on anything but Windows) and then the table for `os`; lists add up.
@@ -607,11 +731,17 @@ impl Manifest {
                     let differs = |mine: &Option<String>, theirs: &Option<String>| {
                         theirs.is_some() && mine != theirs
                     };
-                    if differs(&dep.path, &extra.path) || differs(&dep.version, &extra.version) {
+                    let ws_conflict = extra.workspace.is_some_and(|w| w != dep.workspace);
+                    if differs(&dep.path, &extra.path)
+                        || differs(&dep.version, &extra.version)
+                        || ws_conflict
+                    {
                         bail!("[target.{name}.dependencies] {key}: conflicts with [dependencies]");
                     }
                     dep.public = extra.public.unwrap_or(dep.public);
-                    dep.default_features = extra.default_features.unwrap_or(dep.default_features);
+                    if extra.default_features.is_some() {
+                        dep.default_features = extra.default_features;
+                    }
                     if extra.link.is_some() {
                         dep.link = extra.link;
                     }
@@ -619,20 +749,35 @@ impl Manifest {
                         dep.unity = extra.unity.clone();
                     }
                     dep.features.extend(extra.features.iter().cloned());
+                    if dep.public && dep.is_unlinked() {
+                        bail!(
+                            "[target.{name}.dependencies] {key}: public = true cannot be combined with link = false"
+                        );
+                    }
                 }
                 None => {
                     let dep = Dependency {
                         path: extra.path.clone(),
                         version: extra.version.clone(),
+                        workspace: extra.workspace.unwrap_or(false),
                         public: extra.public.unwrap_or(false),
                         features: extra.features.clone(),
-                        default_features: extra.default_features.unwrap_or(true),
+                        default_features: extra.default_features,
                         link: extra.link,
                         unity: extra.unity.clone(),
                     };
-                    if dep.path.is_some() == dep.version.is_some() {
+                    let sources = dep.path.is_some() as u8
+                        + dep.version.is_some() as u8
+                        + dep.workspace as u8;
+                    if sources != 1 {
                         bail!(
-                            "[target.{name}.dependencies] {key} needs exactly one of path and version"
+                            "[target.{name}.dependencies] {key} needs exactly one of path, version and workspace = true"
+                        );
+                    }
+                    check_dep_link(&format!("[target.{name}.dependencies] {key}"), dep.link)?;
+                    if dep.public && dep.is_unlinked() {
+                        bail!(
+                            "[target.{name}.dependencies] {key}: public = true cannot be combined with link = false"
                         );
                     }
                     self.dependencies.insert(key.clone(), dep);
@@ -642,8 +787,11 @@ impl Manifest {
         Ok(())
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         self.package.check()?;
+        if let Some(ws) = &self.workspace {
+            ws.check()?;
+        }
         if !self.package.is_test()
             && (self.test.timeout.is_some()
                 || !self.test.args.is_empty()
@@ -654,25 +802,43 @@ impl Manifest {
         if let Some(source) = &self.source {
             source.check()?;
         }
+        if let Some(sub) = &self.build.output_subdir {
+            check_output_subdir(sub)?;
+        }
+        for feature in self.feature.values() {
+            if let Some(sub) = &feature.build.output_subdir {
+                check_output_subdir(sub)?;
+            }
+        }
         let target_steps = self.target.values().flat_map(|target| &target.generate);
         for step in self.generate.iter().chain(target_steps) {
             step.check()?;
         }
         for (key, dep) in &self.dependencies {
-            if dep.path.is_some() == dep.version.is_some() {
-                bail!("dependency '{key}' needs exactly one of path and version");
+            let sources =
+                dep.path.is_some() as u8 + dep.version.is_some() as u8 + dep.workspace as u8;
+            if sources != 1 {
+                bail!("dependency '{key}' needs exactly one of path, version and workspace = true");
             }
-            if dep.link.is_some_and(Kind::is_program) {
-                bail!("dependency '{key}': link must be \"static\" or \"shared\"");
+            check_dep_link(&format!("dependency '{key}'"), dep.link)?;
+            if dep.public && dep.is_unlinked() {
+                bail!("dependency '{key}': public = true cannot be combined with link = false");
             }
         }
         for (target_name, target) in &self.target {
-            for (key, dep) in &target.dependencies {
-                if dep.link.is_some_and(Kind::is_program) {
-                    bail!(
-                        "[target.{target_name}.dependencies] {key}: link must be \"static\" or \"shared\""
-                    );
+            if let Some(sub) = &target.build.output_subdir {
+                check_output_subdir(sub)?;
+            }
+            for feature in target.feature.values() {
+                if let Some(sub) = &feature.build.output_subdir {
+                    check_output_subdir(sub)?;
                 }
+            }
+            for (key, dep) in &target.dependencies {
+                check_dep_link(
+                    &format!("[target.{target_name}.dependencies] {key}"),
+                    dep.link,
+                )?;
             }
         }
         Ok(())
@@ -748,6 +914,9 @@ fn add_build(base: &mut Build, extra: &Build) {
     }
     if extra.subsystem.is_some() {
         base.subsystem = extra.subsystem.clone();
+    }
+    if extra.output_subdir.is_some() {
+        base.output_subdir = extra.output_subdir.clone();
     }
     if let Some(extra_unity) = &extra.unity {
         match (&mut base.unity, extra_unity) {
@@ -987,8 +1156,11 @@ w = { path = "deps/w" }
         .unwrap();
         target_override.check().unwrap();
         target_override.resolve("emscripten").unwrap();
-        assert_eq!(target_override.dependencies["sdl"].link, Some(Kind::Static));
-        assert!(!target_override.dependencies["sdl"].default_features);
+        assert_eq!(
+            target_override.dependencies["sdl"].link,
+            Some(DepLink::Kind(Kind::Static))
+        );
+        assert!(!target_override.dependencies["sdl"].default_features());
     }
 
     #[test]
@@ -999,5 +1171,64 @@ w = { path = "deps/w" }
         let mut manifest: Manifest =
             toml::from_str("[package]\nname = \"x\"\n[dependencies]\na = { path = \"a\" }\n[target.unix.dependencies]\na = { path = \"b\" }").unwrap();
         assert!(manifest.resolve("linux").is_err());
+    }
+
+    #[test]
+    fn output_subdir_link_false_and_workspace_deps_validate() {
+        assert_eq!(
+            effective_output_subdir(Kind::Test, None).as_deref(),
+            Some("tests")
+        );
+        assert_eq!(effective_output_subdir(Kind::Test, Some("")), None);
+        assert_eq!(
+            effective_output_subdir(Kind::Shared, Some("/plugins\\sub/")).as_deref(),
+            Some("plugins/sub")
+        );
+        assert!(check_output_subdir("../bad").is_err());
+        assert!(check_output_subdir("/abs").is_err());
+        #[cfg(windows)]
+        assert!(check_output_subdir("C:\\abs").is_err());
+
+        let m: Manifest = toml::from_str(
+            "[package]\nname = \"app\"\n[dependencies]\n\
+             p = { workspace = true, link = false }\n\
+             lib = { workspace = true, public = true }\n",
+        )
+        .unwrap();
+        m.check().unwrap();
+        assert!(m.dependencies["p"].is_unlinked());
+        assert!(m.dependencies["p"].workspace);
+        assert!(!m.dependencies["lib"].is_unlinked());
+
+        // `link = false` + `public = true` is rejected.
+        let bad_pub: Manifest = toml::from_str(
+            "[package]\nname = \"app\"\n[dependencies]\n\
+             p = { workspace = true, link = false, public = true }\n",
+        )
+        .unwrap();
+        assert!(bad_pub.check().is_err());
+
+        // `link = true` and `workspace = true` + `path` are rejected.
+        let bad_bool: Manifest = toml::from_str(
+            "[package]\nname = \"app\"\n[dependencies]\np = { path = \"../p\", link = true }\n",
+        )
+        .unwrap();
+        assert!(bad_bool.check().is_err());
+        let bad_combo: Manifest = toml::from_str(
+            "[package]\nname = \"app\"\n[dependencies]\np = { workspace = true, path = \"../p\" }\n",
+        )
+        .unwrap();
+        assert!(bad_combo.check().is_err());
+
+        let ws_def: WorkspaceDef = toml::from_str(
+            "members = [\"app\"]\n[dependencies]\nember = { path = \"../ember/ember\" }\n",
+        )
+        .unwrap();
+        ws_def.check().unwrap();
+        let bad_ws_def: WorkspaceDef = toml::from_str(
+            "members = [\"app\"]\n[dependencies]\nember = { path = \"../ember\", version = \"1\" }\n",
+        )
+        .unwrap();
+        assert!(bad_ws_def.check().is_err());
     }
 }

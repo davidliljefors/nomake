@@ -1,10 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::track;
 
 /// SipHash costs more than the lookups it guards when a build touches tens of thousands of paths.
 pub type Map<K, V> = HashMap<K, V, xxhash_rust::xxh3::Xxh3DefaultBuilder>;
+pub type Set<T> = HashSet<T, xxhash_rust::xxh3::Xxh3DefaultBuilder>;
+
+pub fn hasher() -> xxhash_rust::xxh3::Xxh3 {
+    xxhash_rust::xxh3::Xxh3::new()
+}
 
 /// XXH3-64: stable across versions and platforms, so it is safe to persist.
 pub fn hash(bytes: &[u8]) -> u64 {

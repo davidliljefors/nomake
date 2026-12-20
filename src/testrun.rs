@@ -31,6 +31,12 @@ const TIMEOUT_DRAIN_GRACE: Duration = Duration::from_millis(50);
 /// Refresh cadence for the live TTY progress view.
 const LIVE_TICK: Duration = Duration::from_millis(80);
 
+/// Minimum interval between non-forced event-driven redraws to prevent flicker under rapid completions.
+const MIN_DRAW_INTERVAL: Duration = Duration::from_millis(33);
+
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const MIN_LIVE_COLS: u16 = 20;
@@ -332,6 +338,8 @@ fn physical_rows(widths: &[usize], cols: u16) -> u16 {
 struct LiveTerminal {
     enabled: bool,
     prev_widths: Vec<usize>,
+    last_draw: Option<Instant>,
+    buf: Vec<u8>,
 }
 
 impl LiveTerminal {
@@ -339,35 +347,46 @@ impl LiveTerminal {
         Self {
             enabled,
             prev_widths: Vec::new(),
+            last_draw: None,
+            buf: Vec::with_capacity(512),
         }
     }
 
-    fn draw(&mut self, lines: &[String], cols: u16) {
+    fn draw(&mut self, lines: &[String], cols: u16, force: bool) {
         if !self.enabled || lines.is_empty() {
+            return;
+        }
+        if !force && self.last_draw.is_some_and(|t| t.elapsed() < MIN_DRAW_INTERVAL) {
             return;
         }
         if self.draw_to(&mut io::stdout().lock(), lines, cols).is_err() {
             let _ = self.clear(cols);
             self.enabled = false;
+        } else {
+            self.last_draw = Some(Instant::now());
         }
     }
 
     fn draw_to(&mut self, out: &mut impl Write, lines: &[String], cols: u16) -> io::Result<()> {
+        self.buf.clear();
+        self.buf.write_all(SYNC_BEGIN)?;
         if !self.prev_widths.is_empty() {
             let up = physical_rows(&self.prev_widths, cols).saturating_sub(1);
             if up > 0 {
-                queue!(out, MoveUp(up))?;
+                queue!(self.buf, MoveUp(up))?;
             }
-            queue!(out, MoveToColumn(0))?;
+            queue!(self.buf, MoveToColumn(0))?;
         }
         for (idx, line) in lines.iter().enumerate() {
             if idx > 0 {
-                write!(out, "\r\n")?;
+                self.buf.write_all(b"\r\n")?;
             }
-            queue!(out, Clear(ClearType::CurrentLine))?;
-            write!(out, "{line}")?;
+            self.buf.write_all(line.as_bytes())?;
+            queue!(self.buf, Clear(ClearType::UntilNewLine))?;
         }
-        queue!(out, Clear(ClearType::FromCursorDown))?;
+        queue!(self.buf, Clear(ClearType::FromCursorDown))?;
+        self.buf.write_all(SYNC_END)?;
+        out.write_all(&self.buf)?;
         out.flush()?;
         self.prev_widths = lines.iter().map(|l| l.chars().count()).collect();
         Ok(())
@@ -381,11 +400,15 @@ impl LiveTerminal {
         if self.prev_widths.is_empty() {
             return Ok(());
         }
+        self.buf.clear();
+        self.buf.write_all(SYNC_BEGIN)?;
         let up = physical_rows(&self.prev_widths, cols).saturating_sub(1);
         if up > 0 {
-            queue!(out, MoveUp(up))?;
+            queue!(self.buf, MoveUp(up))?;
         }
-        queue!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+        queue!(self.buf, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+        self.buf.write_all(SYNC_END)?;
+        out.write_all(&self.buf)?;
         out.flush()?;
         self.prev_widths.clear();
         Ok(())
@@ -526,31 +549,34 @@ fn execute_specs(
     let mut live = LiveTerminal::new(live_enabled);
     let mut tick = 0usize;
 
-    let redraw =
-        |live: &mut LiveTerminal, finished: usize, running: &[Option<Instant>], tick: usize| {
-            if !live.enabled {
-                return;
-            }
-            let Ok((cols, rows)) = terminal::size() else {
-                let _ = live.clear(80);
-                live.enabled = false;
-                return;
-            };
-            if cols < MIN_LIVE_COLS || rows < MIN_LIVE_ROWS {
-                let _ = live.clear(cols);
-                return;
-            }
-            let now = Instant::now();
-            let active: Vec<(&str, Duration)> = running
-                .iter()
-                .enumerate()
-                .filter_map(|(i, started)| {
-                    started.map(|t| (specs[i].name, now.saturating_duration_since(t)))
-                })
-                .collect();
-            let frame = render_live_frame(total, finished, &active, name_width, tick, cols, rows);
-            live.draw(&frame, cols);
+    let redraw = |live: &mut LiveTerminal,
+                  finished: usize,
+                  running: &[Option<Instant>],
+                  tick: usize,
+                  force: bool| {
+        if !live.enabled {
+            return;
+        }
+        let Ok((cols, rows)) = terminal::size() else {
+            let _ = live.clear(80);
+            live.enabled = false;
+            return;
         };
+        if cols < MIN_LIVE_COLS || rows < MIN_LIVE_ROWS {
+            let _ = live.clear(cols);
+            return;
+        }
+        let now = Instant::now();
+        let active: Vec<(&str, Duration)> = running
+            .iter()
+            .enumerate()
+            .filter_map(|(i, started)| {
+                started.map(|t| (specs[i].name, now.saturating_duration_since(t)))
+            })
+            .collect();
+        let frame = render_live_frame(total, finished, &active, name_width, tick, cols, rows);
+        live.draw(&frame, cols, force);
+    };
 
     let apply = |evt: Event,
                  running: &mut [Option<Instant>],
@@ -584,7 +610,7 @@ fn execute_specs(
         }
         drop(tx);
 
-        redraw(&mut live, finished, &running, tick);
+        redraw(&mut live, finished, &running, tick, true);
 
         while finished < total {
             let evt = if live.enabled {
@@ -592,7 +618,7 @@ fn execute_specs(
                     Ok(evt) => evt,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         tick = tick.wrapping_add(1);
-                        redraw(&mut live, finished, &running, tick);
+                        redraw(&mut live, finished, &running, tick, true);
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -607,7 +633,7 @@ fn execute_specs(
             while let Ok(more) = rx.try_recv() {
                 apply(more, &mut running, &mut results, &mut finished);
             }
-            redraw(&mut live, finished, &running, tick);
+            redraw(&mut live, finished, &running, tick, finished == total);
         }
     });
 
@@ -748,6 +774,10 @@ mod tests {
         let mut first = Vec::new();
         live.draw_to(&mut first, &wide_frame, 80).unwrap();
         let first_s = String::from_utf8(first).unwrap();
+        assert!(first_s.starts_with("\x1b[?2026h"), "{first_s:?}");
+        assert!(first_s.ends_with("\x1b[?2026l"), "{first_s:?}");
+        assert!(!first_s.contains("\x1b[2K"), "must overwrite in place instead of clearing full line");
+        assert!(first_s.contains("\x1b[K") || first_s.contains("\x1b[0K"), "{first_s:?}");
         assert!(!first_s.contains("\x1b[?25l"), "must not hide cursor");
         assert!(!first_s.contains("\x1b[?25h"), "must not toggle cursor");
 
@@ -758,9 +788,11 @@ mod tests {
         live.draw_to(&mut second, &narrow_frame, 30).unwrap();
         let second_s = String::from_utf8(second).unwrap();
         assert!(
-            second_s.starts_with("\x1b[4A"),
-            "expected MoveUp(4) after reflow, got: {second_s:?}"
+            second_s.starts_with("\x1b[?2026h\x1b[4A"),
+            "expected SYNC_BEGIN + MoveUp(4) after reflow, got: {second_s:?}"
         );
+        assert!(second_s.ends_with("\x1b[?2026l"), "{second_s:?}");
+        assert!(!second_s.contains("\x1b[2K"));
         assert!(second_s.contains("\x1b[J") || second_s.contains("\x1b[0J"));
         assert!(!second_s.contains("\x1b[?25l") && !second_s.contains("\x1b[?25h"));
 
@@ -769,9 +801,10 @@ mod tests {
         live.clear_to(&mut cleared, 20).unwrap();
         let cleared_s = String::from_utf8(cleared).unwrap();
         assert!(
-            cleared_s.starts_with("\x1b[1A"),
-            "expected MoveUp(1) on clear after reflow, got: {cleared_s:?}"
+            cleared_s.starts_with("\x1b[?2026h\x1b[1A"),
+            "expected SYNC_BEGIN + MoveUp(1) on clear after reflow, got: {cleared_s:?}"
         );
+        assert!(cleared_s.ends_with("\x1b[?2026l"), "{cleared_s:?}");
         assert!(cleared_s.contains("\x1b[J") || cleared_s.contains("\x1b[0J"));
         assert!(live.prev_widths.is_empty());
     }

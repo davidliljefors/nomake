@@ -455,8 +455,8 @@ fn wasm_falls_back_to_static_for_dual_mode_libs_and_runs_host_generators_and_js_
     );
     let test = sandbox.nomake("suite", &["test", "-a", "wasm32"], None);
     assert!(test.status.success(), "{}", text(&test));
-    assert!(sandbox.exists("suite/build/wasm32-debug/suite.js"));
-    assert!(!sandbox.exists("suite/build/wasm32-debug/suite.html"));
+    assert!(sandbox.exists("suite/build/wasm32-debug/tests/suite.js"));
+    assert!(!sandbox.exists("suite/build/wasm32-debug/tests/suite.html"));
 }
 
 #[test]
@@ -978,7 +978,7 @@ fn vs_solution_builds_under_parallel_msbuild_without_lock_or_state_corruption() 
     // Non-test members built; `suite` (`type = "test"`) skipped by `Build Solution`.
     assert!(sandbox.exists("ws/build/x64-debug/app.exe"));
     assert!(sandbox.exists("ws/build/x64-debug/tool.exe"));
-    assert!(!sandbox.exists("ws/build/x64-debug/suite.exe"));
+    assert!(!sandbox.exists("ws/build/x64-debug/tests/suite.exe"));
     assert_eq!(
         fs::read_to_string(sandbox.root.join("ws/nomake.lock")).unwrap(),
         lock_before
@@ -987,7 +987,7 @@ fn vs_solution_builds_under_parallel_msbuild_without_lock_or_state_corruption() 
     // Subsequent CLI `nomake build -a x64` sees an intact `.nomake_state` with zero stale targets!
     let noop = sandbox.nomake("ws", &["build", "-a", "x64"], None);
     assert!(noop.status.success(), "{}", text(&noop));
-    assert!(text(&noop).contains("no work to do"), "{}", text(&noop));
+    assert!(text(&noop).contains("up to date"), "{}", text(&noop));
 }
 
 fn write_test_ws(sandbox: &Sandbox, members: &[&str]) {
@@ -1404,7 +1404,7 @@ int main(void) {
     }
 
     // 1. First build compiles in unity buckets (plus excluded.c standalone) and runs cleanly.
-    let first = sandbox.nomake("app", &["run"], None);
+    let first = sandbox.nomake("app", &["run", "-v"], None);
     if text(&first).contains("no C++ compiler found") {
         return;
     }
@@ -1425,7 +1425,7 @@ int main(void) {
     let noop = sandbox.nomake("app", &["build"], None);
     let out_noop = text(&noop);
     assert!(noop.status.success(), "{out_noop}");
-    assert!(out_noop.contains("no work to do"), "{out_noop}");
+    assert!(out_noop.contains("up to date"), "{out_noop}");
 
     // 3. Edit f1.c: nomake ejects f1.c from its unity bucket into standalone mode.
     sandbox.write("app/src/f1.c", "int f1(void) { return 100; }\n");
@@ -1446,19 +1446,21 @@ int main(void) {
     sandbox.age("app/src/f1.c", 10);
     std::thread::sleep(Duration::from_millis(20));
     sandbox.write("app/src/f1.c", "int f1(void) { return 200; }\n");
-    let edit2 = sandbox.nomake("app", &["run"], None);
+    let edit2 = sandbox.nomake("app", &["run", "-v"], None);
     let out_edit2 = text(&edit2);
     assert!(edit2.status.success(), "{out_edit2}");
     assert!(out_edit2.contains("sum=219"), "{out_edit2}");
     assert!(out_edit2.contains("CC src/f1.c"), "{out_edit2}");
     assert!(
-        !out_edit2.contains("unity_c_"),
+        !out_edit2
+            .lines()
+            .any(|line| line.starts_with('[') && line.contains("unity_c_")),
         "second edit to standalone f1.c must not rebuild any unity bucket:\n{out_edit2}"
     );
 
     // 5. Edit f2.c with max_standalone = 1: f2.c is ejected and f1.c folds back into its bucket.
     sandbox.write("app/src/f2.c", "int f2(void) { return 20; }\n");
-    let edit3 = sandbox.nomake("app", &["run"], None);
+    let edit3 = sandbox.nomake("app", &["run", "-v"], None);
     let out_edit3 = text(&edit3);
     assert!(edit3.status.success(), "{out_edit3}");
     assert!(out_edit3.contains("sum=237"), "{out_edit3}");
@@ -1478,13 +1480,13 @@ fn test_runtime_dep_builds_before_focused_clean_test_without_linking() {
     sandbox.write("ws/nomake.toml", "[workspace]\nmembers = [\"suite\"]\n");
     sandbox.write(
         "ws/helper/nomake.toml",
-        "[package]\nname = \"helper\"\ntype = \"executable\"\n",
+        "[package]\nname = \"helper\"\ntype = \"executable\"\n[build]\noutput_subdir = \"tests\"\n",
     );
     sandbox.write("ws/helper/src/main.cpp", "int main() { return 42; }\n");
     sandbox.write(
         "ws/plugin/nomake.toml",
         "[package]\nname = \"plugin\"\ntype = \"shared\"\n\
-         [build]\npublic_defines = [\"PLUGIN_LINKED_LEAK=1\"]\n",
+         [build]\npublic_defines = [\"PLUGIN_LINKED_LEAK=1\"]\noutput_subdir = \"tests\"\n",
     );
     let plugin_src = if cfg!(windows) {
         "extern \"C\" __declspec(dllexport) int plugin_value() { return 7; }\n"
@@ -1617,11 +1619,210 @@ fn windows_release_build_emits_and_tracks_pdb() {
 
     let noop = sandbox.nomake("app", &["build", "-r"], None);
     assert!(noop.status.success(), "{}", text(&noop));
-    assert!(text(&noop).contains("no work to do"), "{}", text(&noop));
+    assert!(text(&noop).contains("up to date"), "{}", text(&noop));
 
     // Removing the PDB must trigger a relink to regenerate it.
     fs::remove_file(&pdb).unwrap();
     let relink = sandbox.nomake("app", &["build", "-r"], None);
     assert!(relink.status.success(), "{}", text(&relink));
     assert!(pdb.is_file(), "expected PDB to be regenerated");
+}
+
+#[test]
+fn workspace_deps_link_false_and_output_subdir_layout() {
+    let sandbox = Sandbox::new("ws deps link_false subdir");
+    sandbox.write(
+        "extlib/nomake.toml",
+        "[package]\nname = \"extlib\"\ntype = \"static\"\n",
+    );
+    sandbox.write("extlib/include/extlib.h", "#pragma once\ninline int ext_val() { return 10; }\n");
+    sandbox.write("extlib/src/ext.cpp", "#include <extlib.h>\nint ext_link_fn() { return ext_val(); }\n");
+
+    sandbox.write(
+        "ws/nomake.toml",
+        "[workspace]\nprimary = \"app\"\nmembers = [\"app\", \"plugin\", \"helper\", \"suite\"]\n\
+         [workspace.dependencies]\nextlib = { path = \"../extlib\" }\n",
+    );
+    sandbox.write(
+        "ws/plugin/nomake.toml",
+        "[package]\nname = \"plugin\"\ntype = \"shared\"\n\
+         [build]\npublic_defines = [\"PLUGIN_LEAK=1\"]\noutput_subdir = \"plugins\"\n",
+    );
+    let plugin_src = if cfg!(windows) {
+        "extern \"C\" __declspec(dllexport) int plugin_fn() { return 7; }\n"
+    } else {
+        "extern \"C\" int plugin_fn() { return 7; }\n"
+    };
+    sandbox.write("ws/plugin/src/p.cpp", plugin_src);
+
+    sandbox.write(
+        "ws/helper/nomake.toml",
+        "[package]\nname = \"helper\"\ntype = \"executable\"\n[build]\noutput_subdir = \"tools\"\n",
+    );
+    sandbox.write("ws/helper/src/h.cpp", "int main() { return 25; }\n");
+
+    sandbox.write(
+        "ws/suite/nomake.toml",
+        "[package]\nname = \"suite\"\ntype = \"test\"\n[dependencies]\nextlib = { workspace = true }\n",
+    );
+    sandbox.write(
+        "ws/suite/src/t.cpp",
+        "#include <nomake/tests.h>\n#include <extlib.h>\nTEST(ok) { TEST_CHECK(ext_val() == 10); }\n",
+    );
+
+    sandbox.write(
+        "ws/app/nomake.toml",
+        "[package]\nname = \"app\"\ntype = \"executable\"\n\
+         [dependencies]\n\
+         extlib = { workspace = true }\n\
+         plugin = { workspace = true, link = false }\n\
+         helper = { workspace = true, link = false }\n",
+    );
+    let app_src = if cfg!(windows) {
+        "#ifdef PLUGIN_LEAK\n#error \"plugin must not leak\"\n#endif\n\
+         #include <extlib.h>\n\
+         #define WIN32_LEAN_AND_MEAN\n#include <windows.h>\n#include <cstring>\n#include <cstdio>\n\
+         int ext_link_fn();\n\
+         int main() {\n\
+             char path[MAX_PATH];\n\
+             DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);\n\
+             if (n == 0) return 1;\n\
+             char* sep = std::strrchr(path, '\\\\');\n\
+             if (!sep) return 1;\n\
+             std::strcpy(sep + 1, \"plugins\\\\plugin.dll\");\n\
+             HMODULE mod = LoadLibraryA(path);\n\
+             if (!mod) return 2;\n\
+             typedef int (*Fn)();\n\
+             Fn fn = (Fn)GetProcAddress(mod, \"plugin_fn\");\n\
+             if (!fn) return 3;\n\
+             int pv = fn();\n\
+             FreeLibrary(mod);\n\
+             std::strcpy(sep + 1, \"tools\\\\helper.exe\");\n\
+             STARTUPINFOA si = {}; si.cb = sizeof(si);\n\
+             PROCESS_INFORMATION pi = {};\n\
+             if (!CreateProcessA(path, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 4;\n\
+             WaitForSingleObject(pi.hProcess, 5000);\n\
+             DWORD code = 0;\n\
+             GetExitCodeProcess(pi.hProcess, &code);\n\
+             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);\n\
+             int sum = ext_link_fn() + pv + (int)code;\n\
+             std::printf(\"sum=%d\\n\", sum);\n\
+             return sum == 42 ? 0 : 5;\n\
+         }\n"
+    } else {
+        let plugin_rel = if cfg!(target_os = "macos") {
+            "plugins/libplugin.dylib"
+        } else {
+            "plugins/libplugin.so"
+        };
+        format!(
+            "#ifdef PLUGIN_LEAK\n#error \"plugin must not leak\"\n#endif\n\
+             #include <extlib.h>\n\
+             #include <dlfcn.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\
+             #include <cstring>\n#include <cstdio>\n\
+             int ext_link_fn();\n\
+             int main(int argc, char** argv) {{\n\
+                 char path[4096];\n\
+                 const char* self = argv[0];\n\
+                 std::snprintf(path, sizeof(path), \"%s\", self);\n\
+                 char* sep = std::strrchr(path, '/');\n\
+                 if (!sep) return 1;\n\
+                 std::strcpy(sep + 1, \"{plugin_rel}\");\n\
+                 void* mod = dlopen(path, RTLD_NOW);\n\
+                 if (!mod) return 2;\n\
+                 typedef int (*Fn)();\n\
+                 Fn fn = (Fn)dlsym(mod, \"plugin_fn\");\n\
+                 if (!fn) return 3;\n\
+                 int pv = fn();\n\
+                 dlclose(mod);\n\
+                 std::strcpy(sep + 1, \"tools/helper\");\n\
+                 pid_t pid = fork();\n\
+                 if (pid < 0) return 4;\n\
+                 if (pid == 0) {{ execl(path, path, (char*)NULL); _exit(127); }}\n\
+                 int status = 0;\n\
+                 if (waitpid(pid, &status, 0) != pid) return 4;\n\
+                 int hv = WIFEXITED(status) ? WEXITSTATUS(status) : -1;\n\
+                 int sum = ext_link_fn() + pv + hv;\n\
+                 std::printf(\"sum=%d\\n\", sum);\n\
+                 return sum == 42 ? 0 : 5;\n\
+             }}\n"
+        )
+        .leak()
+    };
+    sandbox.write("ws/app/src/main.cpp", app_src);
+
+    let run = sandbox.nomake("ws", &["run"], None);
+    if text(&run).contains("no C++ compiler found") {
+        return;
+    }
+    assert!(run.status.success(), "{}", text(&run));
+    assert!(text(&run).contains("sum=42"), "{}", text(&run));
+
+    let cfg_dir = fs::read_dir(sandbox.root.join("ws/build"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "vs"))
+        .unwrap();
+    let plugin_file = if cfg!(windows) {
+        "plugins/plugin.dll"
+    } else if cfg!(target_os = "macos") {
+        "plugins/libplugin.dylib"
+    } else {
+        "plugins/libplugin.so"
+    };
+    let helper_file = if cfg!(windows) {
+        "tools/helper.exe"
+    } else {
+        "tools/helper"
+    };
+    let suite_file = if cfg!(windows) {
+        "tests/suite.exe"
+    } else {
+        "tests/suite"
+    };
+    assert!(cfg_dir.join(plugin_file).is_file());
+    assert!(cfg_dir.join(helper_file).is_file());
+    assert!(!cfg_dir.join(suite_file).exists());
+
+    let tested = sandbox.nomake("ws", &["test"], None);
+    assert!(tested.status.success(), "{}", text(&tested));
+    assert!(cfg_dir.join(suite_file).is_file());
+
+    assert!(sandbox.nomake("ws", &["clean", "plugin"], None).status.success());
+    assert!(!cfg_dir.join(plugin_file).exists());
+    assert!(sandbox.nomake("ws", &["clean", "suite"], None).status.success());
+    assert!(!cfg_dir.join(suite_file).exists());
+}
+
+#[test]
+fn quiet_non_tty_build_caps_error_output_and_verbose_shows_all() {
+    let sandbox = Sandbox::new("quiet error cap");
+    sandbox.write(
+        "app/nomake.toml",
+        "[package]\nname = \"app\"\ntype = \"executable\"\n",
+    );
+    let mut bad = String::new();
+    for i in 0..60 {
+        bad.push_str(&format!("int fn_{i}(void) {{ return unknown_sym_{i}; }}\n"));
+    }
+    bad.push_str("int main(void) { return 0; }\n");
+    sandbox.write("app/src/main.c", &bad);
+
+    let quiet = sandbox.nomake("app", &["build"], None);
+    let qout = text(&quiet);
+    if qout.contains("no C++ compiler found") {
+        return;
+    }
+    assert!(!quiet.status.success(), "{qout}");
+    assert!(qout.contains("FAILED:"), "{qout}");
+    assert!(qout.contains("more lines omitted)"), "{qout}");
+    assert!(qout.contains("Build failed."), "{qout}");
+    assert!(!qout.contains("[1/"), "quiet mode should not print step headers:\n{qout}");
+
+    let verbose = sandbox.nomake("app", &["build", "-v"], None);
+    let vout = text(&verbose);
+    assert!(!verbose.status.success(), "{vout}");
+    assert!(vout.contains("[1/"), "verbose mode should print step headers:\n{vout}");
+    assert!(!vout.contains("more lines omitted)"), "verbose mode must not truncate:\n{vout}");
 }

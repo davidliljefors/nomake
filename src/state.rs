@@ -32,8 +32,8 @@ pub struct Content {
 
 #[derive(Default)]
 struct Tables {
-    paths: Vec<String>,
-    ids: Map<String, u32>,
+    paths: Vec<Arc<str>>,
+    ids: Map<Arc<str>, u32>,
     entries: Map<u32, Arc<Entry>>,
     contents: Map<u32, Content>,
 }
@@ -118,10 +118,16 @@ impl<'a> Reader<'a> {
 
 /// Returns the tables, the number of records read, and whether the whole file parsed cleanly.
 fn parse(data: &[u8]) -> (Tables, usize, bool) {
-    let mut tables = Tables::default();
     if !data.starts_with(MAGIC) {
-        return (tables, 0, false);
+        return (Tables::default(), 0, false);
     }
+    let est = data.len() / 128;
+    let mut tables = Tables {
+        paths: Vec::with_capacity(est),
+        ids: Map::with_capacity_and_hasher(est, Default::default()),
+        entries: Map::with_capacity_and_hasher(est / 4, Default::default()),
+        contents: Map::with_capacity_and_hasher(est / 8, Default::default()),
+    };
     let mut reader = Reader {
         data,
         pos: MAGIC.len(),
@@ -132,7 +138,8 @@ fn parse(data: &[u8]) -> (Tables, usize, bool) {
             match reader.take(1)?[0] {
                 1 => {
                     let len = reader.u32()? as usize;
-                    let path = String::from_utf8_lossy(reader.take(len)?).into_owned();
+                    let path: Arc<str> =
+                        Arc::from(String::from_utf8_lossy(reader.take(len)?).as_ref());
                     tables.ids.insert(path.clone(), tables.paths.len() as u32);
                     tables.paths.push(path);
                 }
@@ -182,7 +189,7 @@ fn compact(old: &Tables) -> (Tables, Vec<u8>) {
     let mut buf = MAGIC.to_vec();
     let intern = |tables: &mut Tables, buf: &mut Vec<u8>, id: u32| -> u32 {
         let path = &old.paths[id as usize];
-        if let Some(&new_id) = tables.ids.get(path) {
+        if let Some(&new_id) = tables.ids.get(path.as_ref()) {
             return new_id;
         }
         let new_id = tables.paths.len() as u32;
@@ -213,6 +220,19 @@ fn compact(old: &Tables) -> (Tables, Vec<u8>) {
         tables.contents.insert(path, *content);
     }
     (tables, buf)
+}
+
+fn intern_locked(tables: &mut Tables, buf: &mut Vec<u8>, path: &Path) -> u32 {
+    let key = path.to_string_lossy();
+    if let Some(&id) = tables.ids.get(key.as_ref()) {
+        return id;
+    }
+    let id = tables.paths.len() as u32;
+    let arc: Arc<str> = Arc::from(key.as_ref());
+    tables.paths.push(arc.clone());
+    tables.ids.insert(arc, id);
+    put_path(buf, &key);
+    id
 }
 
 impl State {
@@ -254,19 +274,15 @@ impl State {
             return id;
         }
         let mut tables = self.tables.write().unwrap();
-        if let Some(&id) = tables.ids.get(key.as_ref()) {
-            return id;
-        }
-        let id = tables.paths.len() as u32;
-        tables.paths.push(key.to_string());
-        tables.ids.insert(key.to_string(), id);
         let mut buf = Vec::new();
-        put_path(&mut buf, &key);
-        self.append(buf);
+        let id = intern_locked(&mut tables, &mut buf, path);
+        if !buf.is_empty() {
+            self.append(buf);
+        }
         id
     }
 
-    /// Ids for many path lists at once: hits are resolved in parallel under a single read lock, misses are interned after.
+    /// Ids for many path lists at once: hits are resolved in parallel under a single read lock, misses are interned together under one write lock.
     pub fn intern_lists(&self, lists: &[&[PathBuf]]) -> Vec<Vec<u32>> {
         let tables = self.tables.read().unwrap();
         let mut ids: Vec<Vec<u32>> = lists
@@ -285,18 +301,60 @@ impl State {
             })
             .collect();
         drop(tables);
-        for (paths, row) in lists.iter().zip(&mut ids) {
-            for (path, id) in paths.iter().zip(row) {
-                if *id == u32::MAX {
-                    *id = self.intern(path);
+        if ids.iter().any(|row| row.contains(&u32::MAX)) {
+            let mut tables = self.tables.write().unwrap();
+            let mut buf = Vec::new();
+            for (paths, row) in lists.iter().zip(&mut ids) {
+                for (path, id) in paths.iter().zip(row) {
+                    if *id == u32::MAX {
+                        *id = intern_locked(&mut tables, &mut buf, path);
+                    }
                 }
+            }
+            if !buf.is_empty() {
+                self.append(buf);
             }
         }
         ids
     }
 
-    pub fn paths(&self) -> Vec<String> {
+    pub fn intern_batch(&self, paths: &[PathBuf]) -> Vec<u32> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let tables = self.tables.read().unwrap();
+        let mut ids: Vec<u32> = paths
+            .iter()
+            .map(|path| {
+                tables
+                    .ids
+                    .get(path.to_string_lossy().as_ref())
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            })
+            .collect();
+        drop(tables);
+        if ids.contains(&u32::MAX) {
+            let mut tables = self.tables.write().unwrap();
+            let mut buf = Vec::new();
+            for (path, id) in paths.iter().zip(&mut ids) {
+                if *id == u32::MAX {
+                    *id = intern_locked(&mut tables, &mut buf, path);
+                }
+            }
+            if !buf.is_empty() {
+                self.append(buf);
+            }
+        }
+        ids
+    }
+
+    pub fn paths(&self) -> Vec<Arc<str>> {
         self.tables.read().unwrap().paths.clone()
+    }
+
+    pub fn with_entries<R>(&self, f: impl FnOnce(&Map<u32, Arc<Entry>>) -> R) -> R {
+        f(&self.tables.read().unwrap().entries)
     }
 
     pub fn entry(&self, out: u32) -> Option<Arc<Entry>> {

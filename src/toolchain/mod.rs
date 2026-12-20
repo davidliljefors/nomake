@@ -131,7 +131,7 @@ impl Arch {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Linker {
     pub program: PathBuf,
-    prefix: Vec<String>,
+    pub(crate) prefix: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -201,6 +201,7 @@ pub struct LinkSpec<'a> {
     pub kind: Kind,
     pub out: &'a Path,
     pub objs: &'a [PathBuf],
+    pub obj_groups: &'a [&'a [PathBuf]],
     pub libs: &'a [PathBuf],
     pub sys_libs: &'a [String],
     pub flags: &'a [String],
@@ -630,6 +631,16 @@ impl Toolchain {
             .map_or(&self.cxx, |linker| &linker.program)
     }
 
+    /// True when the active linker is `lld-link` and supports `/start-lib ... /end-lib` lazy object groups.
+    pub fn supports_start_lib(&self) -> bool {
+        self.linker.as_ref().is_some_and(|linker| {
+            linker
+                .program
+                .file_stem()
+                .is_some_and(|stem| stem.to_string_lossy().to_ascii_lowercase().contains("lld-link"))
+        })
+    }
+
     /// (file to produce, file other packages link against)
     pub fn artifact(&self, kind: Kind, name: &str) -> Result<(String, String)> {
         if self.os == Os::Emscripten {
@@ -731,47 +742,63 @@ impl Toolchain {
         kind.is_program().then(|| Launch::Native(out.to_path_buf()))
     }
 
-    pub fn compile_args(&self, spec: &CompileSpec) -> Vec<String> {
+    pub(crate) fn compile_args_prefix(&self, spec: &CompileSpec, args: &mut Vec<String>) {
         let msvc = self.msvc_style();
         let dialect = if msvc { &MSVC_COMPILE } else { &GNU_COMPILE };
-        let mut args: Vec<String> = self.target_args.clone();
-        flags::extend(&mut args, dialect.always);
+        args.extend(self.target_args.iter().cloned());
+        flags::extend(args, dialect.always);
         match spec.lang {
-            SourceLang::C => flags::extend(&mut args, dialect.c_source),
-            SourceLang::ObjC => flags::extend(&mut args, dialect.objc_source),
+            SourceLang::C => flags::extend(args, dialect.c_source),
+            SourceLang::ObjC => flags::extend(args, dialect.objc_source),
             SourceLang::ObjCxx => {
-                flags::extend(&mut args, dialect.objcxx_source);
-                dialect.std.push(&mut args, spec.std);
+                flags::extend(args, dialect.objcxx_source);
+                dialect.std.push(args, spec.std);
             }
             SourceLang::Cxx => {
                 if !msvc && matches!(spec.pch, Pch::Build { .. }) {
-                    flags::extend(&mut args, GNU_PCH_HEADER_LANG);
+                    flags::extend(args, GNU_PCH_HEADER_LANG);
                 }
-                dialect.std.push(&mut args, spec.std);
+                dialect.std.push(args, spec.std);
             }
         }
         match (spec.pch, msvc) {
             (Pch::None, _) | (Pch::Build { .. }, false) => {}
             (Pch::Build { name, file }, true) => {
-                MSVC_PCH_CREATE.push(&mut args, name);
-                MSVC_PCH_FILE.push(&mut args, path_string(file));
+                MSVC_PCH_CREATE.push(args, name);
+                MSVC_PCH_FILE.push(args, path_string(file));
             }
             (Pch::Use { name, file }, true) => {
-                MSVC_PCH_USE.push(&mut args, name);
-                MSVC_PCH_FORCE_INCLUDE.push(&mut args, name);
-                MSVC_PCH_FILE.push(&mut args, path_string(file));
+                MSVC_PCH_USE.push(args, name);
+                MSVC_PCH_FORCE_INCLUDE.push(args, name);
+                MSVC_PCH_FILE.push(args, path_string(file));
             }
-            (Pch::Use { file, .. }, false) => GNU_PCH_USE.push(&mut args, path_string(file)),
+            (Pch::Use { file, .. }, false) => GNU_PCH_USE.push(args, path_string(file)),
         }
         args.push(dialect.compile_only.into());
-        args.push(path_string(spec.src));
-        dialect.object.push(&mut args, path_string(spec.obj));
+    }
+
+    pub(crate) fn compile_args_file(
+        &self,
+        src: &Path,
+        obj: &Path,
+        depfile: &Path,
+        args: &mut Vec<String>,
+    ) {
+        let msvc = self.msvc_style();
+        let dialect = if msvc { &MSVC_COMPILE } else { &GNU_COMPILE };
+        args.push(path_string(src));
+        dialect.object.push(args, path_string(obj));
         if !msvc {
-            flags::extend(&mut args, GNU_DEPFILE_FLAGS);
-            GNU_DEPFILE.push(&mut args, path_string(spec.depfile));
+            flags::extend(args, GNU_DEPFILE_FLAGS);
+            GNU_DEPFILE.push(args, path_string(depfile));
         }
+    }
+
+    pub(crate) fn compile_args_suffix(&self, spec: &CompileSpec, args: &mut Vec<String>) {
+        let msvc = self.msvc_style();
+        let dialect = if msvc { &MSVC_COMPILE } else { &GNU_COMPILE };
         flags::extend(
-            &mut args,
+            args,
             if spec.release {
                 dialect.release
             } else {
@@ -784,23 +811,30 @@ impl Toolchain {
         } else {
             &dialect.crt
         };
-        flags::extend(&mut args, table[crt_index(spec.crt, spec.release)]);
+        flags::extend(args, table[crt_index(spec.crt, spec.release)]);
         if clang_windows && spec.release {
-            flags::extend(&mut args, CLANG_WINDOWS_RELEASE_DEBUG);
+            flags::extend(args, CLANG_WINDOWS_RELEASE_DEBUG);
         }
         if self.family == Family::ClangCl || clang_windows {
-            flags::extend(&mut args, CODEVIEW_GHASH);
+            flags::extend(args, CODEVIEW_GHASH);
         }
         if !msvc && !matches!(self.os, Os::Windows | Os::Emscripten) {
-            flags::extend(&mut args, PIC);
+            flags::extend(args, PIC);
         }
         for dir in spec.includes {
-            dialect.include.push(&mut args, path_string(dir));
+            dialect.include.push(args, path_string(dir));
         }
         for define in spec.defines {
-            dialect.define.push(&mut args, define.as_str());
+            dialect.define.push(args, define.as_str());
         }
         args.extend(spec.flags.iter().cloned());
+    }
+
+    pub fn compile_args(&self, spec: &CompileSpec) -> Vec<String> {
+        let mut args = Vec::new();
+        self.compile_args_prefix(spec, &mut args);
+        self.compile_args_file(spec.src, spec.obj, spec.depfile, &mut args);
+        self.compile_args_suffix(spec, &mut args);
         args
     }
 
@@ -898,6 +932,13 @@ impl Toolchain {
             }
         }
         args.extend(spec.objs.iter().map(|obj| path_string(obj)));
+        for &group in spec.obj_groups {
+            if !group.is_empty() {
+                args.push("/start-lib".into());
+                args.extend(group.iter().map(|obj| path_string(obj)));
+                args.push("/end-lib".into());
+            }
+        }
         args.extend(spec.libs.iter().map(|lib| path_string(lib)));
         args.extend(spec.sys_libs.iter().map(|name| (dialect.sys_lib)(name)));
         if spec.crt == Crt::Static
@@ -985,6 +1026,7 @@ mod tests {
             kind: Kind::Executable,
             out: Path::new("a.exe"),
             objs: &[PathBuf::from("a.o")],
+            obj_groups: &[],
             libs: &[],
             sys_libs: &["kernel32".to_string()],
             flags: &["/raw".to_string()],
@@ -1039,6 +1081,7 @@ mod tests {
             kind: Kind::Executable,
             out: Path::new("app.html"),
             objs: &[PathBuf::from("a.o")],
+            obj_groups: &[],
             libs: &[],
             sys_libs: &[],
             flags: &[],
@@ -1195,6 +1238,7 @@ mod tests {
                     kind: Kind::Executable,
                     out: Path::new("app.exe"),
                     objs: &[PathBuf::from("a.o")],
+                    obj_groups: &[],
                     libs: &[],
                     sys_libs: &[],
                     flags: &[],

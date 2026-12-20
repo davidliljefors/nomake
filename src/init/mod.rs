@@ -12,7 +12,7 @@ use toml_edit::{DocumentMut, Item};
 mod registry;
 mod tui;
 
-use crate::config::{Kind, Manifest};
+use crate::config::{DepLink, Kind, Manifest};
 use crate::scanner::{collect_sources, is_header, is_source};
 use crate::util::{absolute, rel_str};
 use crate::Result;
@@ -144,28 +144,32 @@ struct Selection {
 
 pub struct Dep {
     pub key: String,
-    /// Relative to the package, with forward slashes; empty for a registry dependency.
+    /// Relative to the package, with forward slashes; empty for a registry or workspace dependency.
     pub path: String,
     /// The version requirement when this is a registry package.
     pub version: Option<String>,
+    pub workspace: bool,
     pub on: bool,
     pub configured: bool,
     pub public: bool,
     pub features: Vec<String>,
     pub default_features: bool,
-    pub link: Option<Kind>,
+    pub link: Option<DepLink>,
 }
 
 impl Dep {
     pub fn label(&self) -> String {
-        match &self.version {
-            Some(version) => format!("{} (registry {version})", self.key),
-            None => self.path.clone(),
+        if self.workspace {
+            format!("{} (workspace)", self.key)
+        } else if let Some(version) = &self.version {
+            format!("{} (registry {version})", self.key)
+        } else {
+            self.path.clone()
         }
     }
 
     fn is_folder(&self, dir: &Path, root: &Path) -> bool {
-        self.version.is_none() && absolute(&root.join(&self.path)) == dir
+        !self.workspace && self.version.is_none() && absolute(&root.join(&self.path)) == dir
     }
 }
 
@@ -307,6 +311,7 @@ fn find_deps(root: &Path) -> Vec<Dep> {
                 path: format!("deps/{name}"),
                 key: name,
                 version: None,
+                workspace: false,
                 on: configured,
                 configured,
                 public: false,
@@ -325,27 +330,29 @@ fn load_deps(root: &Path, manifest: &Manifest) -> Vec<Dep> {
     let mut deps: Vec<Dep> = manifest
         .dependencies
         .iter()
-        .map(|(key, dep)| match (&dep.path, &dep.version) {
-            (Some(path), _) => Dep {
+        .map(|(key, dep)| match (&dep.path, &dep.version, dep.workspace) {
+            (Some(path), _, _) => Dep {
                 key: key.clone(),
                 path: path.replace('\\', "/"),
                 version: None,
+                workspace: false,
                 on: true,
                 configured: root.join(path).join("nomake.toml").is_file(),
                 public: dep.public,
                 features: dep.features.clone(),
-                default_features: dep.default_features,
+                default_features: dep.default_features(),
                 link: dep.link,
             },
-            (None, version) => Dep {
+            (None, version, ws) => Dep {
                 key: key.clone(),
                 path: String::new(),
                 version: version.clone(),
+                workspace: ws,
                 on: true,
                 configured: true,
                 public: dep.public,
                 features: dep.features.clone(),
-                default_features: dep.default_features,
+                default_features: dep.default_features(),
                 link: dep.link,
             },
         })
@@ -555,6 +562,7 @@ impl Model {
             key,
             path,
             version: None,
+            workspace: false,
             on: configured,
             configured,
             public: false,
@@ -874,11 +882,19 @@ impl Model {
                 extras += ", default-features = false";
             }
             if let Some(link) = dep.link {
-                extras += &format!(", link = {:?}", link.name());
+                match link {
+                    DepLink::Bool(false) => extras += ", link = false",
+                    DepLink::Bool(true) => extras += ", link = true",
+                    DepLink::Kind(kind) => extras += &format!(", link = {:?}", kind.name()),
+                }
             }
-            let spec = match &dep.version {
-                Some(version) => format!("version = {version:?}"),
-                None => format!("path = {:?}", dep.path),
+            let spec = if dep.workspace {
+                "workspace = true".to_string()
+            } else {
+                match &dep.version {
+                    Some(version) => format!("version = {version:?}"),
+                    None => format!("path = {:?}", dep.path),
+                }
             };
             out += &format!("{} = {{ {spec}{extras} }}\n", toml_key(&dep.key));
         }

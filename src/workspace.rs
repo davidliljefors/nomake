@@ -1,12 +1,17 @@
 //! Project and `[workspace]` discovery: every project is a workspace of one or more packages sharing
 //! `root_dir`'s `build/`, `nomake.lock`, `compile_commands.json` and `build/vs/`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use serde::Deserialize;
 
-use crate::config::{Kind, Manifest, Os, TestConfig, Toolchain, UnityConfig, WorkspaceDef};
+use crate::config::{
+    effective_output_subdir, Kind, Manifest, Os, Package, TestConfig, Toolchain, UnityConfig,
+    WorkspaceDef, WorkspaceDependency,
+};
 use crate::util::{self, absolute, rel_str};
 use crate::Result;
 
@@ -27,6 +32,7 @@ pub struct Member {
     pub dir: PathBuf,
     pub name: String,
     pub kind: Kind,
+    pub output_subdir: Option<String>,
     /// Set for packages of type `test`.
     pub test: Option<TestConfig>,
 }
@@ -42,29 +48,141 @@ pub struct Project {
     pub primary: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct PkgHeader {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ManifestHeader {
+    package: Option<PkgHeader>,
+    workspace: Option<WorkspaceDef>,
+}
+
+enum ParsedHeader {
+    Package {
+        name: String,
+        workspace: Option<WorkspaceDef>,
+    },
+    Workspace(WorkspaceDef),
+}
+
+fn check_workspace_table(table: &toml::Table, path: &Path) -> Result<()> {
+    for (key, value) in table {
+        if key != "workspace" && key != "toolchain" {
+            let label = if value.is_table() {
+                format!("[{key}]")
+            } else {
+                format!("'{key}'")
+            };
+            bail!(
+                "{}: {label} is not allowed in a workspace nomake.toml (only [workspace] and [toolchain])",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_header(path: &Path) -> Result<ParsedHeader> {
+    let text = crate::track::read_to_string(path)?;
+    let header: ManifestHeader =
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(pkg) = header.package {
+        return Ok(ParsedHeader::Package {
+            name: pkg.name,
+            workspace: header.workspace,
+        });
+    }
+    if let Some(ws) = header.workspace {
+        let table: toml::Table =
+            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        check_workspace_table(&table, path)?;
+        return Ok(ParsedHeader::Workspace(ws));
+    }
+    bail!("{}: needs [package] or [workspace]", path.display());
+}
+
+#[derive(Deserialize)]
+struct MemberBuild {
+    output_subdir: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct MemberTarget {
+    build: Option<MemberBuild>,
+}
+
+#[derive(Deserialize)]
+struct MemberManifest {
+    package: Option<Package>,
+    workspace: Option<WorkspaceDef>,
+    build: Option<MemberBuild>,
+    #[serde(default)]
+    test: TestConfig,
+    #[serde(default)]
+    target: BTreeMap<String, MemberTarget>,
+}
+
+enum ParsedMember {
+    Package((String, Kind, Option<String>, Option<TestConfig>)),
+    Workspace,
+}
+
+fn parse_member(path: &Path, os: Os) -> Result<ParsedMember> {
+    let text = crate::track::read_to_string(path)?;
+    let parsed: MemberManifest =
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(pkg) = parsed.package {
+        pkg.check()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut output_subdir = parsed.build.and_then(|b| b.output_subdir);
+        let os_name = os.name();
+        if os_name != "windows" {
+            if let Some(sub) = parsed
+                .target
+                .get("unix")
+                .and_then(|t| t.build.as_ref())
+                .and_then(|b| b.output_subdir.as_ref())
+            {
+                output_subdir = Some(sub.clone());
+            }
+        }
+        if os_name != "unix" {
+            if let Some(sub) = parsed
+                .target
+                .get(os_name)
+                .and_then(|t| t.build.as_ref())
+                .and_then(|b| b.output_subdir.as_ref())
+            {
+                output_subdir = Some(sub.clone());
+            }
+        }
+        let kind = pkg.kind();
+        return Ok(ParsedMember::Package((
+            pkg.name.clone(),
+            kind,
+            effective_output_subdir(kind, output_subdir.as_deref()),
+            pkg.is_test().then_some(parsed.test),
+        )));
+    }
+    if parsed.workspace.is_some() {
+        return Ok(ParsedMember::Workspace);
+    }
+    bail!("{}: needs [package] or [workspace]", path.display());
+}
+
 fn parse_file(path: &Path, os: Os) -> Result<Parsed> {
     let text = crate::track::read_to_string(path)?;
     let table: toml::Table =
         toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     if table.contains_key("package") {
-        return Ok(Parsed::Package(Box::new(Manifest::load_resolved(
-            path, os,
+        return Ok(Parsed::Package(Box::new(Manifest::from_str_resolved(
+            &text, path, os,
         )?)));
     }
     if table.contains_key("workspace") {
-        for (key, value) in &table {
-            if key != "workspace" && key != "toolchain" {
-                let label = if value.is_table() {
-                    format!("[{key}]")
-                } else {
-                    format!("'{key}'")
-                };
-                bail!(
-                    "{}: {label} is not allowed in a workspace nomake.toml (only [workspace] and [toolchain])",
-                    path.display()
-                );
-            }
-        }
+        check_workspace_table(&table, path)?;
         let ws: WorkspaceManifest =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         return Ok(Parsed::Workspace(ws));
@@ -73,10 +191,12 @@ fn parse_file(path: &Path, os: Os) -> Result<Parsed> {
 }
 
 fn member_from(dir: PathBuf, manifest: &Manifest) -> Member {
+    let kind = manifest.package.kind();
     Member {
         dir,
         name: manifest.package.name.clone(),
-        kind: manifest.package.kind(),
+        kind,
+        output_subdir: effective_output_subdir(kind, manifest.build.output_subdir.as_deref()),
         test: manifest.package.is_test().then(|| manifest.test.clone()),
     }
 }
@@ -123,12 +243,15 @@ fn collect_member_dirs(
     def: &WorkspaceDef,
 ) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
+    let mut seen = util::Set::default();
     if has_root_package {
-        dirs.push(root_dir.to_path_buf());
+        let root = root_dir.to_path_buf();
+        seen.insert(root.clone());
+        dirs.push(root);
     }
     for pattern in &def.members {
         for member in expand(root_dir, pattern)? {
-            if !dirs.contains(&member) {
+            if seen.insert(member.clone()) {
                 dirs.push(member);
             }
         }
@@ -143,64 +266,103 @@ fn load_workspace(
     toolchain: Toolchain,
     default_dir: Option<&Path>,
     os: Os,
+    parse_members: bool,
 ) -> Result<Project> {
+    let root_toml = root_dir.join("nomake.toml");
+    def.check()
+        .map_err(|e| format!("{}: {e}", root_toml.display()))?;
     let has_root_package = root_pkg.is_some();
     let dirs = collect_member_dirs(&root_dir, has_root_package, &def)?;
-    let root_toml = root_dir.join("nomake.toml");
-    let mut members: Vec<Member> = Vec::new();
-    for dir in dirs {
-        let manifest = match (&root_pkg, dir == root_dir) {
-            (Some(pkg), true) => pkg.clone_for_member(),
-            _ => match parse_file(&dir.join("nomake.toml"), os)? {
-                Parsed::Package(pkg) => pkg.clone_for_member(),
-                Parsed::Workspace(_) => {
-                    let rel = rel_str(&root_dir, &dir);
-                    let label = if rel.is_empty() { "." } else { &rel };
-                    bail!(
-                        "workspace member '{label}' is a workspace, list its packages in {}",
-                        root_toml.display()
-                    );
-                }
-            },
-        };
-        if let Some(prev) = members.iter().find(|other| other.name == manifest.0) {
-            bail!(
-                "duplicate package name '{}' in {} and {}",
-                manifest.0,
-                prev.dir.display(),
-                dir.display()
-            );
+    let (members, primary) = if !parse_members {
+        if dirs.is_empty() {
+            bail!("{}: [workspace] has no members", root_toml.display());
         }
-        members.push(Member {
-            dir,
-            name: manifest.0,
-            kind: manifest.1,
-            test: manifest.2,
-        });
-    }
-    if members.is_empty() {
-        bail!("{}: [workspace] has no members", root_toml.display());
-    }
-    let primary = match &def.primary {
-        Some(name) => {
-            let Some(idx) = members.iter().position(|m| m.name == *name) else {
-                let known: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+        let members = dirs
+            .into_iter()
+            .map(|dir| Member {
+                dir,
+                name: String::new(),
+                kind: Kind::Static,
+                output_subdir: None,
+                test: None,
+            })
+            .collect();
+        (members, None)
+    } else {
+        let parsed: Vec<(PathBuf, (String, Kind, Option<String>, Option<TestConfig>))> = dirs
+            .into_par_iter()
+            .map(|dir| {
+                if let (Some(pkg), true) = (&root_pkg, dir == root_dir) {
+                    return Ok((dir, pkg.clone_for_member()));
+                }
+                let rel = rel_str(&root_dir, &dir);
+                match parse_member(&dir.join("nomake.toml"), os)? {
+                    ParsedMember::Package(pkg) => Ok((dir, pkg)),
+                    ParsedMember::Workspace => {
+                        let label = if rel.is_empty() { "." } else { &rel };
+                        bail!(
+                            "workspace member '{label}' is a workspace, list its packages in {}",
+                            root_toml.display()
+                        );
+                    }
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut members: Vec<Member> = Vec::with_capacity(parsed.len());
+        let mut by_name: util::Map<String, usize> =
+            util::Map::with_capacity_and_hasher(parsed.len(), Default::default());
+        for (dir, manifest) in parsed {
+            if let Some(&prev_idx) = by_name.get(&manifest.0) {
                 bail!(
-                    "{}: primary '{name}' is not a workspace member (members: {})",
-                    root_toml.display(),
-                    known.join(", ")
-                );
-            };
-            if !members[idx].kind.is_program() {
-                bail!(
-                    "{}: primary '{name}' is a {} library, not an executable",
-                    root_toml.display(),
-                    members[idx].kind.name()
+                    "duplicate package name '{}' in {} and {}",
+                    manifest.0,
+                    members[prev_idx].dir.display(),
+                    dir.display()
                 );
             }
-            Some(idx)
+            let idx = members.len();
+            by_name.insert(manifest.0.clone(), idx);
+            members.push(Member {
+                dir,
+                name: manifest.0,
+                kind: manifest.1,
+                output_subdir: manifest.2,
+                test: manifest.3,
+            });
         }
-        None => None,
+        if members.is_empty() {
+            bail!("{}: [workspace] has no members", root_toml.display());
+        }
+        for key in def.dependencies.keys() {
+            if by_name.contains_key(key) {
+                bail!(
+                    "{}: [workspace.dependencies] '{key}' duplicates workspace member",
+                    root_toml.display()
+                );
+            }
+        }
+        let primary = match &def.primary {
+            Some(name) => {
+                let Some(idx) = members.iter().position(|m| m.name == *name) else {
+                    let known: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+                    bail!(
+                        "{}: primary '{name}' is not a workspace member (members: {})",
+                        root_toml.display(),
+                        known.join(", ")
+                    );
+                };
+                if !members[idx].kind.is_program() {
+                    bail!(
+                        "{}: primary '{name}' is a {} library, not an executable",
+                        root_toml.display(),
+                        members[idx].kind.name()
+                    );
+                }
+                Some(idx)
+            }
+            None => None,
+        };
+        (members, primary)
     };
     let default_member =
         default_dir.and_then(|target| members.iter().position(|m| m.dir == target));
@@ -217,18 +379,199 @@ fn load_workspace(
 }
 
 impl Manifest {
-    fn clone_for_member(&self) -> (String, Kind, Option<TestConfig>) {
+    fn clone_for_member(&self) -> (String, Kind, Option<String>, Option<TestConfig>) {
+        let kind = self.package.kind();
         (
             self.package.name.clone(),
-            self.package.kind(),
+            kind,
+            effective_output_subdir(kind, self.build.output_subdir.as_deref()),
             self.package.is_test().then(|| self.test.clone()),
         )
+    }
+}
+
+pub(crate) struct EnclosingWorkspace {
+    pub root_dir: PathBuf,
+    pub members: HashMap<String, PathBuf>,
+    pub dependencies: BTreeMap<String, WorkspaceDependency>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkspaceCache {
+    by_pkg: HashMap<PathBuf, Option<PathBuf>>,
+    by_root: HashMap<PathBuf, EnclosingWorkspace>,
+}
+
+impl WorkspaceCache {
+    /// Returns the enclosing workspace for `pkg_dir`, caching all workspace members on load.
+    pub(crate) fn enclosing_for(&mut self, pkg_dir: &Path) -> Result<Option<&EnclosingWorkspace>> {
+        let pkg_dir = absolute(pkg_dir);
+        if let Some(root) = self.by_pkg.get(&pkg_dir) {
+            return Ok(root.as_ref().and_then(|r| self.by_root.get(r)));
+        }
+        let Some(ws) = load_enclosing_workspace(&pkg_dir)? else {
+            self.by_pkg.insert(pkg_dir, None);
+            return Ok(None);
+        };
+        let root = ws.root_dir.clone();
+        for member_dir in ws.members.values() {
+            self.by_pkg.insert(member_dir.clone(), Some(root.clone()));
+        }
+        self.by_pkg.insert(pkg_dir, Some(root.clone()));
+        self.by_root.insert(root.clone(), ws);
+        Ok(self.by_root.get(&root))
+    }
+}
+
+/// Finds and loads the enclosing `[workspace]` for `pkg_dir`, if `pkg_dir` is a member of one.
+/// Used to resolve `{ workspace = true }` against the declaring package's own workspace.
+pub(crate) fn load_enclosing_workspace(pkg_dir: &Path) -> Result<Option<EnclosingWorkspace>> {
+    let pkg_dir = absolute(pkg_dir);
+    let mut found: Option<(PathBuf, Option<String>, WorkspaceDef, Vec<PathBuf>)> = None;
+
+    let self_toml = pkg_dir.join("nomake.toml");
+    if crate::track::is_file(&self_toml) {
+        if let ParsedHeader::Package {
+            name,
+            workspace: Some(def),
+        } = parse_header(&self_toml)?
+        {
+            let dirs = collect_member_dirs(&pkg_dir, true, &def)?;
+            found = Some((pkg_dir.clone(), Some(name), def, dirs));
+        }
+    }
+
+    if found.is_none() {
+        for anc in pkg_dir.parent().into_iter().flat_map(Path::ancestors) {
+            let anc_toml = anc.join("nomake.toml");
+            if !crate::track::is_file(&anc_toml) {
+                continue;
+            }
+            let (anc_name, def) = match parse_header(&anc_toml)? {
+                ParsedHeader::Workspace(ws) => (None, ws),
+                ParsedHeader::Package {
+                    name,
+                    workspace: Some(def),
+                } => (Some(name), def),
+                ParsedHeader::Package {
+                    workspace: None, ..
+                } => continue,
+            };
+            let dirs = collect_member_dirs(anc, anc_name.is_some(), &def)?;
+            if dirs.contains(&pkg_dir) {
+                found = Some((anc.to_path_buf(), anc_name, def, dirs));
+            }
+            break;
+        }
+    }
+
+    let Some((root_dir, root_name, def, dirs)) = found else {
+        return Ok(None);
+    };
+    let root_toml = root_dir.join("nomake.toml");
+    def.check()
+        .map_err(|e| format!("{}: {e}", root_toml.display()))?;
+    let parsed_members: Vec<(PathBuf, String)> = dirs
+        .into_par_iter()
+        .map(|dir| {
+            if let (Some(name), true) = (&root_name, dir == root_dir) {
+                return Ok((dir, name.clone()));
+            }
+            let rel = rel_str(&root_dir, &dir);
+            match parse_header(&dir.join("nomake.toml"))? {
+                ParsedHeader::Package { name, .. } => Ok((dir, name)),
+                ParsedHeader::Workspace(_) => {
+                    let label = if rel.is_empty() { "." } else { &rel };
+                    bail!(
+                        "workspace member '{label}' is a workspace, list its packages in {}",
+                        root_toml.display()
+                    );
+                }
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut members = HashMap::new();
+    for (dir, name) in parsed_members {
+        if let Some(prev) = members.insert(name.clone(), dir.clone()) {
+            bail!(
+                "duplicate package name '{name}' in {} and {}",
+                prev.display(),
+                dir.display()
+            );
+        }
+    }
+    for key in def.dependencies.keys() {
+        if members.contains_key(key) {
+            bail!(
+                "{}: [workspace.dependencies] '{key}' duplicates workspace member",
+                root_toml.display()
+            );
+        }
+    }
+    Ok(Some(EnclosingWorkspace {
+        root_dir,
+        members,
+        dependencies: def.dependencies,
+    }))
+}
+
+/// Finds the workspace/project root directory for `cwd` by reading only `nomake.toml` headers,
+/// avoiding parsing every workspace member on cached plan hits.
+pub fn find_root_dir(cwd: &Path) -> Result<Option<PathBuf>> {
+    let cwd = absolute(cwd);
+    let Some(near) = cwd
+        .ancestors()
+        .find(|dir| dir.join("nomake.toml").is_file())
+        .map(Path::to_path_buf)
+    else {
+        return Ok(None);
+    };
+    match parse_header(&near.join("nomake.toml"))? {
+        ParsedHeader::Workspace(_)
+        | ParsedHeader::Package {
+            workspace: Some(_), ..
+        } => Ok(Some(near)),
+        ParsedHeader::Package {
+            workspace: None, ..
+        } => {
+            for anc in near.parent().into_iter().flat_map(Path::ancestors) {
+                let anc_toml = anc.join("nomake.toml");
+                if !anc_toml.is_file() {
+                    continue;
+                }
+                let (has_root_pkg, def) = match parse_header(&anc_toml)? {
+                    ParsedHeader::Workspace(ws) => (false, ws),
+                    ParsedHeader::Package {
+                        workspace: Some(def),
+                        ..
+                    } => (true, def),
+                    ParsedHeader::Package {
+                        workspace: None, ..
+                    } => continue,
+                };
+                let dirs = collect_member_dirs(anc, has_root_pkg, &def)?;
+                if dirs.contains(&near) {
+                    return Ok(Some(anc.to_path_buf()));
+                }
+                break;
+            }
+            Ok(Some(near))
+        }
     }
 }
 
 impl Project {
     /// Discovers the enclosing workspace or single-package project for `cwd`.
     pub fn discover(cwd: &Path, os: Os) -> Result<Project> {
+        Self::discover_inner(cwd, os, true)
+    }
+
+    /// Discovers workspace member paths without parsing each member manifest (for callers like `compdb` that reload via `scanner`).
+    pub fn discover_light(cwd: &Path, os: Os) -> Result<Project> {
+        Self::discover_inner(cwd, os, false)
+    }
+
+    fn discover_inner(cwd: &Path, os: Os, parse_members: bool) -> Result<Project> {
         let cwd = absolute(cwd);
         let Some(near) = cwd
             .ancestors()
@@ -238,13 +581,27 @@ impl Project {
             bail!("no nomake.toml in {} (run `nomake init`)", cwd.display());
         };
         match parse_file(&near.join("nomake.toml"), os)? {
-            Parsed::Workspace(ws) => {
-                load_workspace(near, None, ws.workspace, ws.toolchain, None, os)
-            }
+            Parsed::Workspace(ws) => load_workspace(
+                near,
+                None,
+                ws.workspace,
+                ws.toolchain,
+                None,
+                os,
+                parse_members,
+            ),
             Parsed::Package(mut pkg) => {
                 if let Some(def) = pkg.workspace.take() {
                     let toolchain = pkg.toolchain.clone();
-                    return load_workspace(near, Some(*pkg), def, toolchain, None, os);
+                    return load_workspace(
+                        near,
+                        Some(*pkg),
+                        def,
+                        toolchain,
+                        None,
+                        os,
+                        parse_members,
+                    );
                 }
                 for anc in near.parent().into_iter().flat_map(Path::ancestors) {
                     let anc_toml = anc.join("nomake.toml");
@@ -270,6 +627,7 @@ impl Project {
                             toolchain,
                             Some(&near),
                             os,
+                            parse_members,
                         );
                     }
                     break;
@@ -660,6 +1018,50 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("primary 'lib' is a static library"), "{err}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_cache_populates_all_members_and_standalone_negatives() {
+        let root = temp("ws_cache");
+        write(
+            &root,
+            "ws/nomake.toml",
+            "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\n",
+        );
+        write(&root, "ws/a/nomake.toml", "[package]\nname = \"alpha\"\n");
+        write(&root, "ws/b/nomake.toml", "[package]\nname = \"beta\"\n");
+        write(&root, "ws/c/nomake.toml", "[package]\nname = \"gamma\"\n");
+        write(&root, "solo/nomake.toml", "[package]\nname = \"solo\"\n");
+
+        let mut cache = WorkspaceCache::default();
+        let ws = cache
+            .enclosing_for(&root.join("ws/a"))
+            .unwrap()
+            .expect("ws/a belongs to workspace");
+        assert_eq!(ws.root_dir, absolute(&root.join("ws")));
+        assert_eq!(cache.by_root.len(), 1);
+        for sub in ["ws/a", "ws/b", "ws/c"] {
+            assert_eq!(
+                cache.by_pkg.get(&absolute(&root.join(sub))),
+                Some(&Some(absolute(&root.join("ws"))))
+            );
+        }
+
+        // Remove unrelated member manifest to prove subsequent lookups hit cache without re-reading disk.
+        fs::remove_file(root.join("ws/c/nomake.toml")).unwrap();
+        let ws_b = cache
+            .enclosing_for(&root.join("ws/b"))
+            .unwrap()
+            .expect("ws/b cached");
+        assert_eq!(ws_b.root_dir, absolute(&root.join("ws")));
+
+        // Standalone package outside any workspace caches negative result.
+        assert!(cache.enclosing_for(&root.join("solo")).unwrap().is_none());
+        assert_eq!(cache.by_pkg.get(&absolute(&root.join("solo"))), Some(&None));
+        fs::remove_file(root.join("solo/nomake.toml")).unwrap();
+        assert!(cache.enclosing_for(&root.join("solo")).unwrap().is_none());
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -9,6 +9,7 @@ mod dag;
 mod executor;
 mod init;
 mod plan_cache;
+mod progress;
 mod registry;
 mod scanner;
 mod state;
@@ -190,15 +191,47 @@ fn real_main() -> Result<i32> {
     }
 
     let here = util::absolute(std::path::Path::new("."));
-    let target_os = args.archs.first().map_or(Os::host(), |arch| arch.os());
-    track::start();
-    let project = workspace::Project::discover(&here, target_os)?;
-
     let mut selectors = args.packages.clone();
     selectors.extend(args.positional.iter().cloned());
     if args.workspace && !selectors.is_empty() {
         bail!("cannot combine '--workspace' with package selectors");
     }
+    if matches!(command.as_str(), "build" | "b") {
+        let arch = single_arch(&args)?;
+        let opts = BuildOpts {
+            release: args.release,
+            arch,
+            jobs: args.jobs,
+            verbose: args.verbose,
+            no_unity: args.no_unity,
+            debug: args.debug,
+        };
+        if let Some(built) = commands::try_fast_build(&here, &selectors, args.workspace, &opts)? {
+            return Ok(if built.ok { 0 } else { 1 });
+        }
+    }
+    if command == "compdb" {
+        if !selectors.is_empty() {
+            bail!("'nomake compdb' takes no package selectors");
+        }
+        let arch = single_arch(&args)?;
+        if let Some(count) = commands::try_fast_compdb(&here, arch, args.release)? {
+            println!("nomake: wrote compile_commands.json ({count} entries)");
+            return Ok(0);
+        }
+        track::start();
+        let project = workspace::Project::discover_light(&here, arch.os())?;
+        return commands::compdb(&project, arch, args.release).map(|_| 0);
+    }
+
+    let target_os = args.archs.first().map_or(Os::host(), |arch| arch.os());
+    if matches!(
+        command.as_str(),
+        "build" | "b" | "run" | "r" | "test" | "t"
+    ) {
+        track::start();
+    }
+    let project = workspace::Project::discover(&here, target_os)?;
 
     if command == "vs" {
         if !selectors.is_empty() {
@@ -248,12 +281,6 @@ fn real_main() -> Result<i32> {
         "clean" => {
             let config = (!args.archs.is_empty() || args.release).then_some((arch, args.release));
             commands::clean(&project, &here, &selectors, config).map(|_| 0)
-        }
-        "compdb" => {
-            if !selectors.is_empty() {
-                bail!("'nomake compdb' takes no package selectors");
-            }
-            commands::compdb(&project, arch, args.release).map(|_| 0)
         }
         _ => unreachable!(),
     }

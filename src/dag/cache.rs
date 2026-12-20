@@ -1,40 +1,61 @@
 //! The graph as a file: toolchains, environments and compile configs are shared by thousands of nodes, so each is stored once and referred to by index.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    dependents_of, Args, CompileCfg, DepStyle, Edge, Graph, Header, Node, NodeKind, Target,
-    ToolEnv, UnityRole,
+    dependents_of, Args, CompileCfg, DepStyle, Edge, Graph, Header, Node, NodeKind, PkgInfo,
+    Target, ToolEnv, UnityRole,
 };
 use crate::config::Crt;
-use crate::toolchain::Toolchain;
+use crate::toolchain::{SourceLang, Toolchain};
+use crate::util::Map;
 
-struct Interner<T> {
-    ids: HashMap<*const T, u32>,
-    items: Vec<Arc<T>>,
+struct RefInterner<'a, T> {
+    ids: Map<*const T, u32>,
+    items: Vec<&'a T>,
 }
 
-impl<T> Interner<T> {
-    fn new() -> Interner<T> {
-        Interner {
-            ids: HashMap::new(),
+impl<'a, T> RefInterner<'a, T> {
+    fn new() -> Self {
+        Self {
+            ids: Map::default(),
             items: Vec::new(),
         }
     }
 
-    fn id(&mut self, item: &Arc<T>) -> u32 {
+    fn id(&mut self, item: &'a Arc<T>) -> u32 {
         *self.ids.entry(Arc::as_ptr(item)).or_insert_with(|| {
-            self.items.push(item.clone());
+            self.items.push(item.as_ref());
             (self.items.len() - 1) as u32
         })
     }
 }
 
-#[derive(Serialize, Deserialize)]
+struct PathRefInterner<'a> {
+    ids: Map<&'a Path, u32>,
+    items: Vec<&'a Path>,
+}
+
+impl<'a> PathRefInterner<'a> {
+    fn new() -> Self {
+        Self {
+            ids: Map::default(),
+            items: Vec::new(),
+        }
+    }
+
+    fn id(&mut self, path: &'a Path) -> u32 {
+        *self.ids.entry(path).or_insert_with(|| {
+            self.items.push(path);
+            (self.items.len() - 1) as u32
+        })
+    }
+}
+
+#[derive(Deserialize)]
 struct CfgFile {
     tc: u32,
     std: String,
@@ -47,19 +68,39 @@ struct CfgFile {
     hash: u64,
 }
 
-#[derive(Serialize, Deserialize)]
-enum ArgsFile {
-    Fixed(Vec<String>),
-    Compile { cfg: u32, lang: crate::toolchain::SourceLang },
+#[derive(Serialize)]
+struct CfgFileRef<'a> {
+    tc: u32,
+    std: &'a str,
+    includes: &'a [PathBuf],
+    defines: &'a [String],
+    flags: &'a [String],
+    release: bool,
+    crt: Crt,
+    pch: &'a Option<(String, PathBuf)>,
+    hash: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
+enum ArgsFile {
+    Fixed(Vec<String>),
+    Compile { cfg: u32, lang: SourceLang },
+}
+
+#[derive(Serialize)]
+enum ArgsFileRef<'a> {
+    Fixed(&'a [String]),
+    Compile { cfg: u32, lang: SourceLang },
+}
+
+#[derive(Deserialize)]
 struct NodeFile {
     kind: NodeKind,
+    pkg: u32,
     desc: String,
-    program: PathBuf,
+    program: u32,
     args: ArgsFile,
-    cwd: PathBuf,
+    cwd: u32,
     env: Option<u32>,
     inputs: Vec<PathBuf>,
     outputs: Vec<PathBuf>,
@@ -71,17 +112,45 @@ struct NodeFile {
     hash: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+struct NodeFileRef<'a> {
+    kind: NodeKind,
+    pkg: u32,
+    desc: &'a str,
+    program: u32,
+    args: ArgsFileRef<'a>,
+    cwd: u32,
+    env: Option<u32>,
+    inputs: &'a [PathBuf],
+    outputs: &'a [PathBuf],
+    deps: &'a [Edge],
+    dep_style: &'a DepStyle,
+    rm_outputs: bool,
+    cutoff: bool,
+    unity: &'a Option<UnityRole>,
+    hash: u64,
+}
+
+#[derive(Deserialize)]
 struct HeaderFile {
     path: PathBuf,
     cfg: u32,
     obj: PathBuf,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+struct HeaderFileRef<'a> {
+    path: &'a Path,
+    cfg: u32,
+    obj: &'a Path,
+}
+
+#[derive(Deserialize)]
 pub struct GraphFile {
+    pkgs: Vec<PkgInfo>,
     toolchains: Vec<Toolchain>,
     envs: Vec<ToolEnv>,
+    paths: Vec<PathBuf>,
     cfgs: Vec<CfgFile>,
     nodes: Vec<NodeFile>,
     headers: Vec<HeaderFile>,
@@ -89,75 +158,95 @@ pub struct GraphFile {
     targets: Vec<Target>,
 }
 
-impl GraphFile {
-    pub fn new(graph: &Graph) -> GraphFile {
-        let mut toolchains = Interner::new();
-        let mut envs = Interner::new();
-        let mut cfgs = Interner::new();
+#[derive(Serialize)]
+pub struct GraphFileRef<'a> {
+    pkgs: &'a [PkgInfo],
+    toolchains: Vec<&'a Toolchain>,
+    envs: Vec<&'a ToolEnv>,
+    paths: Vec<&'a Path>,
+    cfgs: Vec<CfgFileRef<'a>>,
+    nodes: Vec<NodeFileRef<'a>>,
+    headers: Vec<HeaderFileRef<'a>>,
+    root_dir: &'a Path,
+    targets: &'a [Target],
+}
+
+impl<'a> GraphFileRef<'a> {
+    pub fn new(graph: &'a Graph) -> Self {
+        let mut toolchains = RefInterner::new();
+        let mut envs = RefInterner::new();
+        let mut paths = PathRefInterner::new();
+        let mut cfgs = RefInterner::new();
         let nodes = graph
             .nodes
             .iter()
-            .map(|node| NodeFile {
+            .map(|node| NodeFileRef {
                 kind: node.kind,
-                desc: node.desc.clone(),
-                program: node.program.clone(),
+                pkg: node.pkg,
+                desc: &node.desc,
+                program: paths.id(&node.program),
                 args: match &node.args {
-                    Args::Fixed(args) => ArgsFile::Fixed(args.clone()),
-                    Args::Compile { cfg, lang } => ArgsFile::Compile {
+                    Args::Fixed(args) => ArgsFileRef::Fixed(args),
+                    Args::Compile { cfg, lang } => ArgsFileRef::Compile {
                         cfg: cfgs.id(cfg),
                         lang: *lang,
                     },
                 },
-                cwd: node.cwd.clone(),
+                cwd: paths.id(&node.cwd),
                 env: node.env.as_ref().map(|env| envs.id(env)),
-                inputs: node.inputs.clone(),
-                outputs: node.outputs.clone(),
-                deps: node.deps.clone(),
-                dep_style: node.dep_style.clone(),
+                inputs: &node.inputs,
+                outputs: &node.outputs,
+                deps: &node.deps,
+                dep_style: &node.dep_style,
                 rm_outputs: node.rm_outputs,
                 cutoff: node.cutoff,
-                unity: node.unity.clone(),
+                unity: &node.unity,
                 hash: node.hash,
             })
             .collect();
         let headers = graph
             .headers
             .iter()
-            .map(|header| HeaderFile {
-                path: header.path.clone(),
+            .map(|header| HeaderFileRef {
+                path: &header.path,
                 cfg: cfgs.id(&header.cfg),
-                obj: header.obj.clone(),
+                obj: &header.obj,
             })
             .collect();
         let cfg_files = cfgs
             .items
-            .iter()
-            .map(|cfg| CfgFile {
+            .into_iter()
+            .map(|cfg| CfgFileRef {
                 tc: toolchains.id(&cfg.tc),
-                std: cfg.std.clone(),
-                includes: cfg.includes.clone(),
-                defines: cfg.defines.clone(),
-                flags: cfg.flags.clone(),
+                std: &cfg.std,
+                includes: &cfg.includes,
+                defines: &cfg.defines,
+                flags: &cfg.flags,
                 release: cfg.release,
                 crt: cfg.crt,
-                pch: cfg.pch.clone(),
+                pch: &cfg.pch,
                 hash: cfg.hash,
             })
             .collect();
-        GraphFile {
-            toolchains: toolchains.items.iter().map(|tc| (**tc).clone()).collect(),
-            envs: envs.items.iter().map(|env| (**env).clone()).collect(),
+        GraphFileRef {
+            pkgs: &graph.pkgs,
+            toolchains: toolchains.items,
+            envs: envs.items,
+            paths: paths.items,
             cfgs: cfg_files,
             nodes,
             headers,
-            root_dir: graph.root_dir.clone(),
-            targets: graph.targets.clone(),
+            root_dir: &graph.root_dir,
+            targets: &graph.targets,
         }
     }
+}
 
+impl GraphFile {
     pub fn into_graph(self) -> Option<Graph> {
         let toolchains: Vec<Arc<Toolchain>> = self.toolchains.into_iter().map(Arc::new).collect();
         let envs: Vec<Arc<ToolEnv>> = self.envs.into_iter().map(Arc::new).collect();
+        let paths = &self.paths;
         let cfgs: Vec<Arc<CompileCfg>> = self
             .cfgs
             .into_iter()
@@ -192,10 +281,11 @@ impl GraphFile {
                 };
                 Some(Node {
                     kind: node.kind,
+                    pkg: node.pkg,
                     desc: node.desc,
-                    program: node.program,
+                    program: paths.get(node.program as usize)?.clone(),
                     args,
-                    cwd: node.cwd,
+                    cwd: paths.get(node.cwd as usize)?.clone(),
                     env,
                     inputs: node.inputs,
                     outputs: node.outputs,
@@ -221,10 +311,63 @@ impl GraphFile {
             .collect::<Option<_>>()?;
         Some(Graph {
             dependents: dependents_of(&nodes)?,
+            pkgs: self.pkgs,
             nodes,
             headers,
             root_dir: self.root_dir,
             targets: self.targets,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Os;
+    use crate::dag::build_with_host;
+    use crate::toolchain::{Family, Toolchain};
+    use crate::unity::UnityState;
+    use std::fs;
+
+    #[test]
+    fn borrowed_graph_file_roundtrips_through_postcard() {
+        let root = std::env::temp_dir().join(format!("nomake_cache_rt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("include")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("include/h.h"), "#pragma once\n").unwrap();
+        fs::write(root.join("src/a.cpp"), "#include \"h.h\"\nint main() { return 0; }\n").unwrap();
+        fs::write(
+            root.join("nomake.toml"),
+            "[package]\nname = \"app\"\ntype = \"executable\"\n",
+        )
+        .unwrap();
+
+        let ws = crate::scanner::load(&root, Os::host()).unwrap();
+        let tc = Toolchain::for_tests(Family::Clang);
+        let graph = build_with_host(&ws, &tc, None, false, &root, &root.join("out"), &UnityState::default(), false)
+            .unwrap();
+
+        let bytes = postcard::to_stdvec(&GraphFileRef::new(&graph)).unwrap();
+        let decoded: GraphFile = postcard::from_bytes(&bytes).unwrap();
+        assert!(decoded.paths.len() <= graph.nodes.len() * 2);
+        let rebuilt = decoded.into_graph().unwrap();
+
+        assert_eq!(rebuilt.pkgs, graph.pkgs);
+        assert_eq!(rebuilt.root_dir, graph.root_dir);
+        assert_eq!(rebuilt.targets.len(), graph.targets.len());
+        assert_eq!(rebuilt.targets[0].artifact, graph.targets[0].artifact);
+        assert_eq!(rebuilt.headers.len(), graph.headers.len());
+        assert_eq!(rebuilt.nodes.len(), graph.nodes.len());
+        for (a, b) in rebuilt.nodes.iter().zip(&graph.nodes) {
+            assert_eq!(a.pkg, b.pkg);
+            assert_eq!(a.desc, b.desc);
+            assert_eq!(a.program, b.program);
+            assert_eq!(a.cwd, b.cwd);
+            assert_eq!(a.inputs, b.inputs);
+            assert_eq!(a.outputs, b.outputs);
+            assert_eq!(a.hash, b.hash);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

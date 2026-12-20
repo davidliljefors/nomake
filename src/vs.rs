@@ -1,15 +1,18 @@
 //! `nomake vs`: NMake-style Visual Studio solution in build/vs/. The IDE only browses and edits; builds call back into nomake.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
+
 use crate::commands::out_dir;
 use crate::config::{Kind, Os};
-use crate::dag::{compile_scope, write_test_support};
+use crate::dag::{compile_scope_with_visible, visible, write_test_support};
 use crate::scanner::{self, is_header, Pkg, Workspace};
 use crate::toolchain::{Arch, Toolchain};
-use crate::util::{hash, hash_seeded};
+use crate::util::{hash, hash_seeded, Map, Set};
 use crate::workspace::Project;
 use crate::Result;
 
@@ -57,7 +60,7 @@ fn configs(archs: &[Arch]) -> Vec<Config> {
 struct Context<'a> {
     ws: &'a Workspace,
     tc: &'a Toolchain,
-    archs: &'a [Arch],
+    cfgs: &'a [Config],
     root_dir: PathBuf,
     nomake: PathBuf,
 }
@@ -80,6 +83,18 @@ struct VsProject {
     deps: Vec<String>,
 }
 
+fn write_if_changed(path: &Path, content: &str, fresh: bool) -> Result<()> {
+    if !fresh {
+        if let Ok(existing) = fs::read(path) {
+            if existing == content.as_bytes() {
+                return Ok(());
+            }
+        }
+    }
+    fs::write(path, content)?;
+    Ok(())
+}
+
 /// Generates `<root_dir>/build/vs/<name>.sln` and per-package `.vcxproj` files for `project`.
 pub fn generate(project: &Project, archs: &[Arch]) -> Result<()> {
     if archs.contains(&Arch::Wasm32) {
@@ -87,69 +102,110 @@ pub fn generate(project: &Project, archs: &[Arch]) -> Result<()> {
     }
     let root_dir = &project.root_dir;
     let vs_dir = root_dir.join("build").join("vs");
+    let fresh = !vs_dir.is_dir();
     fs::create_dir_all(&vs_dir)?;
     let member_dirs = project.member_dirs();
-    let ws = scanner::load_project(
-        root_dir,
-        &member_dirs,
-        &member_dirs,
-        project.has_root_package,
-        None,
-        Os::host(),
-    )?;
-    let tc_cfg = if project.is_workspace {
-        &project.toolchain
+    let (ws, tc) = if project.is_workspace {
+        let (ws_res, tc_res) = rayon::join(
+            || {
+                scanner::load_project(
+                    root_dir,
+                    &member_dirs,
+                    &member_dirs,
+                    project.has_root_package,
+                    None,
+                    Os::host(),
+                )
+            },
+            || Toolchain::detect(&project.toolchain, Arch::host(), &root_dir.join("build")),
+        );
+        (ws_res?, tc_res?)
     } else {
-        &ws.root().toolchain
+        let ws = scanner::load_project(
+            root_dir,
+            &member_dirs,
+            &member_dirs,
+            project.has_root_package,
+            None,
+            Os::host(),
+        )?;
+        let tc = Toolchain::detect(&ws.root().toolchain, Arch::host(), &root_dir.join("build"))?;
+        (ws, tc)
     };
-    let tc = Toolchain::detect(tc_cfg, Arch::host(), &root_dir.join("build"))?;
-    for pkg in ws.pkgs.iter().filter(|pkg| pkg.kind == Kind::Test) {
-        for config in configs(archs) {
-            let out = out_dir(root_dir, config.arch, config.release);
-            write_test_support(&out.join("gen").join(&pkg.name))?;
-        }
+    let cfgs = configs(archs);
+    let test_jobs: Vec<PathBuf> = ws
+        .pkgs
+        .iter()
+        .filter(|pkg| pkg.kind == Kind::Test)
+        .flat_map(|pkg| {
+            cfgs.iter().map(|config| {
+                out_dir(root_dir, config.arch, config.release)
+                    .join("gen")
+                    .join(&pkg.name)
+            })
+        })
+        .collect();
+    test_jobs
+        .par_iter()
+        .try_for_each(|dir| write_test_support(dir).map(|_| ()))?;
+
+    let member_pos_map: Map<&Path, usize> = project
+        .members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.dir.as_path(), i))
+        .collect();
+    let mut is_root = vec![false; ws.pkgs.len()];
+    for &r in &ws.roots {
+        is_root[r] = true;
     }
+
     let ctx = Context {
         ws: &ws,
         tc: &tc,
-        archs,
+        cfgs: &cfgs,
         root_dir: root_dir.clone(),
         nomake: std::env::current_exe()?,
     };
 
-    let mut projects = Vec::new();
-    for (index, pkg) in ws.pkgs.iter().enumerate() {
-        let items = collect_items(pkg);
-        fs::write(
-            vs_dir.join(format!("{}.vcxproj", pkg.name)),
-            project_xml(&ctx, index, &items),
-        )?;
-        fs::write(
-            vs_dir.join(format!("{}.vcxproj.filters", pkg.name)),
-            filters_xml(pkg, &items),
-        )?;
-        let member_pos = project.members.iter().position(|m| m.dir == pkg.root);
-        let is_member = ws.roots.contains(&index);
-        let is_primary = is_member && project.primary.is_some_and(|p| Some(p) == member_pos);
-        let is_test = pkg.kind == Kind::Test;
-        let mut deps = Vec::new();
-        for &dep in pkg.deps.iter().chain(&pkg.peers) {
-            let dep_name = &ws.pkgs[dep].name;
-            if dep_name != &pkg.name && !deps.contains(dep_name) {
-                deps.push(dep_name.clone());
+    let mut projects: Vec<VsProject> = (0..ws.pkgs.len())
+        .into_par_iter()
+        .map(|index| -> Result<VsProject> {
+            let pkg = &ws.pkgs[index];
+            let items = collect_items(pkg);
+            let vis = visible(ctx.ws, index);
+            let vcxproj = project_xml(&ctx, index, &vis, &items);
+            let filters = filters_xml(pkg, &items);
+            write_if_changed(&vs_dir.join(format!("{}.vcxproj", pkg.name)), &vcxproj, fresh)?;
+            write_if_changed(
+                &vs_dir.join(format!("{}.vcxproj.filters", pkg.name)),
+                &filters,
+                fresh,
+            )?;
+            let member_pos = member_pos_map.get(pkg.root.as_path()).copied();
+            let is_member = is_root[index];
+            let is_primary = is_member && project.primary.is_some_and(|p| Some(p) == member_pos);
+            let is_test = pkg.kind == Kind::Test;
+            let mut deps = Vec::new();
+            for &dep in pkg.deps.iter().chain(&pkg.peers) {
+                let dep_name = &ws.pkgs[dep].name;
+                if dep_name != &pkg.name && !deps.contains(dep_name) {
+                    deps.push(dep_name.clone());
+                }
             }
-        }
-        projects.push(VsProject {
-            name: pkg.name.clone(),
-            is_member,
-            is_primary,
-            is_test,
-            is_executable: pkg.kind == Kind::Executable,
-            builds: is_member && !is_test,
-            order: member_pos.unwrap_or(project.members.len() + index),
-            deps,
-        });
-    }
+            Ok(VsProject {
+                name: pkg.name.clone(),
+                is_member,
+                is_primary,
+                is_test,
+                is_executable: pkg.kind == Kind::Executable,
+                builds: is_member && !is_test,
+                order: member_pos.unwrap_or(project.members.len() + index),
+                deps,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     // Visual Studio starts the first project of the solution: prefer `[workspace] primary`, then non-test executables.
     projects.sort_by_key(|p| {
         (
@@ -169,7 +225,7 @@ pub fn generate(project: &Project, archs: &[Arch]) -> Result<()> {
         ws.root().name.clone()
     };
     let solution = vs_dir.join(format!("{solution_name}.sln"));
-    fs::write(&solution, solution_text(&projects, archs))?;
+    write_if_changed(&solution, &solution_text(&projects, &cfgs), fresh)?;
     println!(
         "nomake: wrote {} ({} projects)",
         solution.display(),
@@ -191,15 +247,40 @@ fn guid(seed: &str) -> String {
     )
 }
 
-fn xml(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+fn push_xml(out: &mut String, text: &str) {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"'))
+    {
+        out.push_str(text);
+        return;
+    }
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
-fn property(name: &str, value: &str) -> String {
-    format!("    <{name}>{}</{name}>\n", xml(value))
+#[cfg(test)]
+fn xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    push_xml(&mut out, text);
+    out
+}
+
+fn push_property(out: &mut String, name: &str, value: &str) {
+    out.push_str("    <");
+    out.push_str(name);
+    out.push('>');
+    push_xml(out, value);
+    out.push_str("</");
+    out.push_str(name);
+    out.push_str(">\n");
 }
 
 fn quote_windows_arg(arg: &str) -> String {
@@ -260,16 +341,23 @@ fn make_item(tag: &'static str, pkg: &Pkg, path: &Path) -> Item {
 /// Headers next to the sources plus everything under the include dirs, so excluded folders stay out of the tree.
 fn collect_headers(pkg: &Pkg) -> BTreeSet<PathBuf> {
     let mut headers = BTreeSet::new();
-    let source_dirs: BTreeSet<&Path> = pkg
-        .sources
-        .iter()
-        .filter_map(|source| source.parent())
-        .collect();
-    for dir in source_dirs {
-        add_headers(dir, false, &mut headers);
-    }
+    let mut scanned = Set::default();
+    let mut rec_dirs: Vec<&Path> = Vec::new();
     for dir in pkg.include_public.iter().chain(&pkg.include_private) {
-        add_headers(dir, *dir != pkg.root, &mut headers);
+        let recursive = *dir != pkg.root;
+        if scanned.insert(dir.as_path()) {
+            if recursive {
+                rec_dirs.push(dir.as_path());
+            }
+            add_headers(dir, recursive, &mut headers);
+        }
+    }
+    for source in &pkg.sources {
+        if let Some(dir) = source.parent() {
+            if !rec_dirs.iter().any(|rec| dir.starts_with(rec)) && scanned.insert(dir) {
+                add_headers(dir, false, &mut headers);
+            }
+        }
     }
     headers
 }
@@ -279,74 +367,76 @@ fn add_headers(dir: &Path, recursive: bool, headers: &mut BTreeSet<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if recursive && !name.starts_with('.') && name != "build" {
-                add_headers(&path, true, headers);
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_dir {
+            if recursive {
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy();
+                if !name.starts_with('.') && name != "build" {
+                    add_headers(&entry.path(), true, headers);
+                }
             }
-        } else if is_header(&path) {
-            headers.insert(path);
+        } else {
+            let path = entry.path();
+            if is_header(&path) {
+                headers.insert(path);
+            }
         }
     }
 }
 
-fn project_xml(ctx: &Context, index: usize, items: &[Item]) -> String {
+fn project_xml(ctx: &Context, index: usize, vis: &[usize], items: &[Item]) -> String {
     let pkg = &ctx.ws.pkgs[index];
-    let mut text = String::new();
+    let mut text = String::with_capacity(2048 + items.len() * 96);
     text.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-    text.push_str(&format!(
-        "<Project DefaultTargets=\"Build\" xmlns=\"{MSBUILD_NAMESPACE}\">\n"
-    ));
+    let _ = writeln!(
+        text,
+        "<Project DefaultTargets=\"Build\" xmlns=\"{MSBUILD_NAMESPACE}\">"
+    );
     text.push_str("  <ItemGroup Label=\"ProjectConfigurations\">\n");
-    for config in configs(ctx.archs) {
-        text.push_str(&format!(
-            "    <ProjectConfiguration Include=\"{}\">\n",
-            config.key()
-        ));
-        text.push_str(&format!(
-            "      <Configuration>{}</Configuration>\n",
-            config.profile
-        ));
-        text.push_str(&format!("      <Platform>{}</Platform>\n", config.platform));
+    for config in ctx.cfgs {
+        let key = config.key();
+        let _ = writeln!(text, "    <ProjectConfiguration Include=\"{key}\">");
+        let _ = writeln!(text, "      <Configuration>{}</Configuration>", config.profile);
+        let _ = writeln!(text, "      <Platform>{}</Platform>", config.platform);
         text.push_str("    </ProjectConfiguration>\n");
     }
     text.push_str("  </ItemGroup>\n");
     text.push_str("  <PropertyGroup Label=\"Globals\">\n");
-    text.push_str(&property("ProjectGuid", &guid(&pkg.name)));
-    text.push_str(&property("Keyword", "MakeFileProj"));
-    text.push_str(&property("ProjectName", &pkg.name));
+    push_property(&mut text, "ProjectGuid", &guid(&pkg.name));
+    push_property(&mut text, "Keyword", "MakeFileProj");
+    push_property(&mut text, "ProjectName", &pkg.name);
     text.push_str("  </PropertyGroup>\n");
     text.push_str("  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.Default.props\" />\n");
-    for config in configs(ctx.archs) {
-        text.push_str(&format!(
-            "  <PropertyGroup Condition=\"{}\" Label=\"Configuration\">\n",
-            xml(&condition(&config))
-        ));
-        text.push_str(&property("ConfigurationType", "Makefile"));
-        text.push_str(&property(
+    for config in ctx.cfgs {
+        text.push_str("  <PropertyGroup Condition=\"");
+        push_xml(&mut text, &condition(config));
+        text.push_str("\" Label=\"Configuration\">\n");
+        push_property(&mut text, "ConfigurationType", "Makefile");
+        push_property(
+            &mut text,
             "UseDebugLibraries",
             if config.release { "false" } else { "true" },
-        ));
-        text.push_str(&property("PlatformToolset", "$(DefaultPlatformToolset)"));
+        );
+        push_property(&mut text, "PlatformToolset", "$(DefaultPlatformToolset)");
         text.push_str("  </PropertyGroup>\n");
     }
     text.push_str("  <Import Project=\"$(VCTargetsPath)\\Microsoft.Cpp.props\" />\n");
-    for config in configs(ctx.archs) {
-        text.push_str(&format!(
-            "  <PropertyGroup Condition=\"{}\">\n",
-            xml(&condition(&config))
-        ));
-        text.push_str(&config_properties(ctx, index, &config));
+    for config in ctx.cfgs {
+        text.push_str("  <PropertyGroup Condition=\"");
+        push_xml(&mut text, &condition(config));
+        text.push_str("\">\n");
+        push_config_properties(&mut text, ctx, index, vis, config);
         text.push_str("  </PropertyGroup>\n");
     }
     for tag in ["ClCompile", "ClInclude", "None"] {
         text.push_str("  <ItemGroup>\n");
         for item in items.iter().filter(|item| item.tag == tag) {
-            text.push_str(&format!(
-                "    <{tag} Include=\"{}\" />\n",
-                xml(&item.path.to_string_lossy())
-            ));
+            text.push_str("    <");
+            text.push_str(tag);
+            text.push_str(" Include=\"");
+            push_xml(&mut text, &item.path.to_string_lossy());
+            text.push_str("\" />\n");
         }
         text.push_str("  </ItemGroup>\n");
     }
@@ -355,11 +445,18 @@ fn project_xml(ctx: &Context, index: usize, items: &[Item]) -> String {
     text
 }
 
-fn config_properties(ctx: &Context, index: usize, config: &Config) -> String {
+fn push_config_properties(
+    text: &mut String,
+    ctx: &Context,
+    index: usize,
+    vis: &[usize],
+    config: &Config,
+) {
     let pkg = &ctx.ws.pkgs[index];
     let release = config.release;
     let out = out_dir(&ctx.root_dir, config.arch, release);
-    let (includes, mut defines) = compile_scope(ctx.ws, index, &out.join("gen"));
+    let (includes, mut defines) =
+        compile_scope_with_visible(ctx.ws, index, &out.join("gen"), vis);
     defines.push(if release { "NDEBUG" } else { "_DEBUG" }.to_string());
     defines.push("$(NMakePreprocessorDefinitions)".to_string());
     let mut include_list: Vec<String> = includes
@@ -380,41 +477,38 @@ fn config_properties(ctx: &Context, index: usize, config: &Config) -> String {
     let build = format!("cd /d \"{root}\" && \"{nomake}\" build {name} --arch {arch}{flag}");
     let clean = format!("cd /d \"{root}\" && \"{nomake}\" clean {name} --arch {arch}{flag}");
     let rebuild = format!("{clean} && \"{nomake}\" build {name} --arch {arch}{flag}");
-    let output = out.join(
+    let output = crate::dag::pkg_out_dir(&out, pkg.output_subdir.as_deref()).join(
         ctx.tc
             .artifact(pkg.kind, &pkg.name)
             .expect("artifact name")
             .0,
     );
 
-    let mut text = String::new();
-    text.push_str(&property("NMakeBuildCommandLine", &build));
-    text.push_str(&property("NMakeReBuildCommandLine", &rebuild));
-    text.push_str(&property("NMakeCleanCommandLine", &clean));
-    text.push_str(&property("NMakeOutput", &output.to_string_lossy()));
-    text.push_str(&property(
-        "NMakePreprocessorDefinitions",
-        &defines.join(";"),
-    ));
-    text.push_str(&property("NMakeIncludeSearchPath", &include_list.join(";")));
-    text.push_str(&property("AdditionalOptions", &options.join(" ")));
-    text.push_str(&property(
+    push_property(text, "NMakeBuildCommandLine", &build);
+    push_property(text, "NMakeReBuildCommandLine", &rebuild);
+    push_property(text, "NMakeCleanCommandLine", &clean);
+    push_property(text, "NMakeOutput", &output.to_string_lossy());
+    push_property(text, "NMakePreprocessorDefinitions", &defines.join(";"));
+    push_property(text, "NMakeIncludeSearchPath", &include_list.join(";"));
+    push_property(text, "AdditionalOptions", &options.join(" "));
+    push_property(
+        text,
         "LocalDebuggerWorkingDirectory",
         &pkg.root.to_string_lossy(),
-    ));
+    );
     if pkg.kind == Kind::Test && !pkg.test_args.is_empty() {
         let joined: Vec<String> = pkg.test_args.iter().map(|a| quote_windows_arg(a)).collect();
-        text.push_str(&property(
-            "LocalDebuggerCommandArguments",
-            &joined.join(" "),
-        ));
+        push_property(text, "LocalDebuggerCommandArguments", &joined.join(" "));
     }
-    text
 }
 
 fn filters_xml(pkg: &Pkg, items: &[Item]) -> String {
+    let mut seen_filters = Set::default();
     let mut folders = BTreeSet::new();
     for filter in items.iter().filter_map(|item| item.filter.as_deref()) {
+        if !seen_filters.insert(filter) {
+            continue;
+        }
         let mut folder = String::new();
         for part in filter.split('\\') {
             if !folder.is_empty() {
@@ -425,32 +519,47 @@ fn filters_xml(pkg: &Pkg, items: &[Item]) -> String {
         }
     }
 
-    let mut text = String::new();
+    let mut text = String::with_capacity(512 + items.len() * 128);
     text.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-    text.push_str(&format!(
-        "<Project ToolsVersion=\"4.0\" xmlns=\"{MSBUILD_NAMESPACE}\">\n"
-    ));
+    let _ = writeln!(
+        text,
+        "<Project ToolsVersion=\"4.0\" xmlns=\"{MSBUILD_NAMESPACE}\">"
+    );
     text.push_str("  <ItemGroup>\n");
     for folder in &folders {
-        text.push_str(&format!("    <Filter Include=\"{}\">\n", xml(folder)));
-        text.push_str(&format!(
-            "      <UniqueIdentifier>{}</UniqueIdentifier>\n",
+        text.push_str("    <Filter Include=\"");
+        push_xml(&mut text, folder);
+        text.push_str("\">\n");
+        let _ = writeln!(
+            text,
+            "      <UniqueIdentifier>{}</UniqueIdentifier>",
             guid(&format!("{}\\{folder}", pkg.name))
-        ));
+        );
         text.push_str("    </Filter>\n");
     }
     text.push_str("  </ItemGroup>\n");
     for tag in ["ClCompile", "ClInclude", "None"] {
         text.push_str("  <ItemGroup>\n");
         for item in items.iter().filter(|item| item.tag == tag) {
-            let path = xml(&item.path.to_string_lossy());
             match &item.filter {
                 Some(filter) => {
-                    text.push_str(&format!("    <{tag} Include=\"{path}\">\n"));
-                    text.push_str(&format!("      <Filter>{}</Filter>\n", xml(filter)));
-                    text.push_str(&format!("    </{tag}>\n"));
+                    text.push_str("    <");
+                    text.push_str(tag);
+                    text.push_str(" Include=\"");
+                    push_xml(&mut text, &item.path.to_string_lossy());
+                    text.push_str("\">\n      <Filter>");
+                    push_xml(&mut text, filter);
+                    text.push_str("</Filter>\n    </");
+                    text.push_str(tag);
+                    text.push_str(">\n");
                 }
-                None => text.push_str(&format!("    <{tag} Include=\"{path}\" />\n")),
+                None => {
+                    text.push_str("    <");
+                    text.push_str(tag);
+                    text.push_str(" Include=\"");
+                    push_xml(&mut text, &item.path.to_string_lossy());
+                    text.push_str("\" />\n");
+                }
             }
         }
         text.push_str("  </ItemGroup>\n");
@@ -460,72 +569,75 @@ fn filters_xml(pkg: &Pkg, items: &[Item]) -> String {
 }
 
 /// Non-test member projects build with the solution; test suites and dependency projects still build individually on demand.
-fn solution_text(projects: &[VsProject], archs: &[Arch]) -> String {
+fn solution_text(projects: &[VsProject], cfgs: &[Config]) -> String {
     let has_deps = projects.iter().any(|p| !p.is_member);
     let deps_folder = guid("nomake:deps");
-    let mut text = String::new();
-    text.push_str("Microsoft Visual Studio Solution File, Format Version 12.00\n");
-    text.push_str("# Visual Studio Version 17\n");
-    text.push_str("MinimumVisualStudioVersion = 10.0.40219.1\n");
+    let guids: Map<&str, String> = projects
+        .iter()
+        .map(|p| (p.name.as_str(), guid(&p.name)))
+        .collect();
+    let cfg_keys: Vec<String> = cfgs.iter().map(Config::key).collect();
+
+    let mut text = String::with_capacity(512 + projects.len() * 384);
+    text.push_str("Microsoft Visual Studio Solution File, Format Version 12.00\r\n");
+    text.push_str("# Visual Studio Version 17\r\n");
+    text.push_str("MinimumVisualStudioVersion = 10.0.40219.1\r\n");
     for project in projects {
         let name = &project.name;
-        text.push_str(&format!(
-            "Project(\"{CPP_PROJECT_TYPE}\") = \"{name}\", \"{name}.vcxproj\", \"{}\"\n",
-            guid(name)
-        ));
+        let proj_guid = &guids[name.as_str()];
+        let _ = write!(
+            text,
+            "Project(\"{CPP_PROJECT_TYPE}\") = \"{name}\", \"{name}.vcxproj\", \"{proj_guid}\"\r\n"
+        );
         if !project.deps.is_empty() {
-            text.push_str("\tProjectSection(ProjectDependencies) = postProject\n");
+            text.push_str("\tProjectSection(ProjectDependencies) = postProject\r\n");
             for dep in &project.deps {
-                let dep_guid = guid(dep);
-                text.push_str(&format!("\t\t{dep_guid} = {dep_guid}\n"));
+                let dep_guid = guids
+                    .get(dep.as_str())
+                    .map_or_else(|| guid(dep), String::clone);
+                let _ = write!(text, "\t\t{dep_guid} = {dep_guid}\r\n");
             }
-            text.push_str("\tEndProjectSection\n");
+            text.push_str("\tEndProjectSection\r\n");
         }
-        text.push_str("EndProject\n");
+        text.push_str("EndProject\r\n");
     }
     if has_deps {
-        text.push_str(&format!(
-            "Project(\"{SOLUTION_FOLDER_TYPE}\") = \"deps\", \"deps\", \"{deps_folder}\"\n"
-        ));
-        text.push_str("EndProject\n");
+        let _ = write!(
+            text,
+            "Project(\"{SOLUTION_FOLDER_TYPE}\") = \"deps\", \"deps\", \"{deps_folder}\"\r\n"
+        );
+        text.push_str("EndProject\r\n");
     }
-    text.push_str("Global\n");
-    text.push_str("\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\n");
-    for config in configs(archs) {
-        text.push_str(&format!("\t\t{} = {}\n", config.key(), config.key()));
+    text.push_str("Global\r\n");
+    text.push_str("\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\r\n");
+    for key in &cfg_keys {
+        let _ = write!(text, "\t\t{key} = {key}\r\n");
     }
-    text.push_str("\tEndGlobalSection\n");
-    text.push_str("\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\n");
+    text.push_str("\tEndGlobalSection\r\n");
+    text.push_str("\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\r\n");
     for project in projects {
-        let guid = guid(&project.name);
-        for config in configs(archs) {
-            text.push_str(&format!(
-                "\t\t{guid}.{}.ActiveCfg = {}\n",
-                config.key(),
-                config.key()
-            ));
+        let proj_guid = &guids[project.name.as_str()];
+        for key in &cfg_keys {
+            let _ = write!(text, "\t\t{proj_guid}.{key}.ActiveCfg = {key}\r\n");
             if project.builds {
-                text.push_str(&format!(
-                    "\t\t{guid}.{}.Build.0 = {}\n",
-                    config.key(),
-                    config.key()
-                ));
+                let _ = write!(text, "\t\t{proj_guid}.{key}.Build.0 = {key}\r\n");
             }
         }
     }
-    text.push_str("\tEndGlobalSection\n");
-    text.push_str("\tGlobalSection(SolutionProperties) = preSolution\n");
-    text.push_str("\t\tHideSolutionNode = FALSE\n");
-    text.push_str("\tEndGlobalSection\n");
+    text.push_str("\tEndGlobalSection\r\n");
+    text.push_str("\tGlobalSection(SolutionProperties) = preSolution\r\n");
+    text.push_str("\t\tHideSolutionNode = FALSE\r\n");
+    text.push_str("\tEndGlobalSection\r\n");
     if has_deps {
-        text.push_str("\tGlobalSection(NestedProjects) = preSolution\n");
+        text.push_str("\tGlobalSection(NestedProjects) = preSolution\r\n");
         for project in projects.iter().filter(|p| !p.is_member) {
-            text.push_str(&format!("\t\t{} = {deps_folder}\n", guid(&project.name)));
+            let proj_guid = &guids[project.name.as_str()];
+            let _ = write!(text, "\t\t{proj_guid} = {deps_folder}\r\n");
         }
-        text.push_str("\tEndGlobalSection\n");
+        text.push_str("\tEndGlobalSection\r\n");
     }
-    text.push_str("EndGlobal\n");
-    text.replace('\n', "\r\n")
+    text.push_str("EndGlobal\r\n");
+    text
 }
 
 #[cfg(test)]

@@ -1,12 +1,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::config::{Dependency, Kind, Manifest, Os, Sources, Toolchain};
+use crate::config::{
+    effective_output_subdir, DepLink, Dependency, Kind, Manifest, Os, Sources, Toolchain,
+};
 use crate::registry;
 use crate::track;
-use crate::util::{absolute, glob, matches, rel_str};
+use crate::util::{self, absolute, glob, matches, rel_str};
 use crate::Result;
 
 pub struct Pkg {
@@ -26,6 +29,7 @@ pub struct Pkg {
     pub libs: Vec<String>,
     pub resources: Vec<PathBuf>,
     pub subsystem: Option<String>,
+    pub output_subdir: Option<String>,
     pub unity: crate::config::Unity,
     pub unity_explicit: bool,
     pub generate: Vec<crate::config::Generate>,
@@ -35,8 +39,8 @@ pub struct Pkg {
     pub reexports: Vec<usize>,
     /// Packages from the root project's dependencies that this package's headers and defines come from, without linking or depending on them.
     pub peers: Vec<usize>,
-    /// Executable dependencies built for the target before running this test, without linking them.
-    pub test_runtime_deps: Vec<usize>,
+    /// Dependencies built before/with this package without linking them or exposing headers/defines (`link = false` or `[test] runtime_deps`).
+    pub unlinked_deps: Vec<usize>,
     pub toolchain: Toolchain,
     pub test_args: Vec<String>,
 }
@@ -105,8 +109,8 @@ impl Workspace {
                     .map(|d| remap[d].unwrap())
                     .collect();
                 pkg.peers = pkg.peers.into_iter().map(|d| remap[d].unwrap()).collect();
-                pkg.test_runtime_deps = pkg
-                    .test_runtime_deps
+                pkg.unlinked_deps = pkg
+                    .unlinked_deps
                     .into_iter()
                     .map(|d| remap[d].unwrap())
                     .collect();
@@ -128,8 +132,9 @@ impl Workspace {
     ) {
         let Some(cfg) = unity else { return };
         let resolved = cfg.resolve();
+        let member_set: util::Set<&Path> = member_dirs.iter().map(PathBuf::as_path).collect();
         for pkg in &mut self.pkgs {
-            if !pkg.unity_explicit && member_dirs.contains(&pkg.root) {
+            if !pkg.unity_explicit && member_set.contains(pkg.root.as_path()) {
                 pkg.unity = resolved.clone();
             }
         }
@@ -162,10 +167,28 @@ pub fn load_project(
         }
     }
     let mut resolver = registry::Resolver::new(lock_dir, update)?;
+    let mut ws_cache = crate::workspace::WorkspaceCache::default();
+    let mut raw_texts: util::Map<PathBuf, Arc<str>> = util::Map::default();
     // Lock every member and target OS first; recipes stay unfetched unless one references a nested path manifest.
-    let (manifests, links) = read_manifests(all_roots, has_root_package, &mut resolver, os)?;
-    for other in Os::ALL.into_iter().filter(|&other| other != os) {
-        read_manifests(all_roots, has_root_package, &mut resolver, other)?;
+    let (manifests, links, has_target_deps) = read_manifests(
+        all_roots,
+        has_root_package,
+        &mut resolver,
+        &mut ws_cache,
+        &mut raw_texts,
+        os,
+    )?;
+    if has_target_deps {
+        for other in Os::ALL.into_iter().filter(|&other| other != os) {
+            read_manifests(
+                all_roots,
+                has_root_package,
+                &mut resolver,
+                &mut ws_cache,
+                &mut raw_texts,
+                other,
+            )?;
+        }
     }
     resolver.save()?;
     let reachable = reachable_dirs(active_roots, all_roots, &manifests, &links);
@@ -176,7 +199,16 @@ pub fn load_project(
 /// Loads host-executable generator tools against the already-resolved lockfile without rewriting `nomake.lock`.
 pub fn load_host_tools(lock_dir: &Path, roots: &[PathBuf]) -> Result<Workspace> {
     let mut resolver = registry::Resolver::new(lock_dir, None)?;
-    let (manifests, links) = read_manifests(roots, true, &mut resolver, Os::host())?;
+    let mut ws_cache = crate::workspace::WorkspaceCache::default();
+    let mut raw_texts: util::Map<PathBuf, Arc<str>> = util::Map::default();
+    let (manifests, links, _) = read_manifests(
+        roots,
+        true,
+        &mut resolver,
+        &mut ws_cache,
+        &mut raw_texts,
+        Os::host(),
+    )?;
     let reachable = reachable_dirs(roots, roots, &manifests, &links);
     resolver.fetch_dirs(&reachable)?;
     finish_workspace(manifests, &links, roots, roots, true)
@@ -239,13 +271,15 @@ fn finish_workspace(
     active_roots: &[PathBuf],
     has_root_package: bool,
 ) -> Result<Workspace> {
+    let root_rank: util::Map<&Path, usize> = all_roots
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.as_path(), i))
+        .collect();
     let mut crt_entries: Vec<(usize, String, crate::config::Crt)> = manifests
         .iter()
         .filter_map(|(dir, m)| {
-            let rank = all_roots
-                .iter()
-                .position(|r| r == dir)
-                .unwrap_or(usize::MAX);
+            let rank = root_rank.get(dir.as_path()).copied().unwrap_or(usize::MAX);
             Some((rank, m.package.name.clone(), m.build.crt?))
         })
         .collect();
@@ -306,42 +340,132 @@ fn locate(
     }
 }
 
+fn resolve_workspace_deps(
+    dir: &Path,
+    manifest: &mut Manifest,
+    ws_cache: &mut crate::workspace::WorkspaceCache,
+) -> Result<()> {
+    if !manifest.dependencies.values().any(|dep| dep.workspace) {
+        return Ok(());
+    }
+    let manifest_path = dir.join("nomake.toml");
+    let ws = ws_cache.enclosing_for(dir)?;
+    for (key, dep) in &mut manifest.dependencies {
+        if !dep.workspace {
+            continue;
+        }
+        let Some(ws) = ws else {
+            bail!(
+                "{}: dependency '{key}' uses workspace = true, but package is not in a [workspace]",
+                manifest_path.display()
+            );
+        };
+        if let Some(member_dir) = ws.members.get(key) {
+            dep.path = Some(member_dir.to_string_lossy().into_owned());
+        } else if let Some(ws_dep) = ws.dependencies.get(key) {
+            if let Some(path) = &ws_dep.path {
+                dep.path = Some(absolute(&ws.root_dir.join(path)).to_string_lossy().into_owned());
+            } else if let Some(version) = &ws_dep.version {
+                dep.version = Some(version.clone());
+            }
+            let mut merged = ws_dep.features.clone();
+            for feat in &dep.features {
+                if !merged.contains(feat) {
+                    merged.push(feat.clone());
+                }
+            }
+            dep.features = merged;
+            if dep.default_features.is_none() {
+                dep.default_features = Some(ws_dep.default_features);
+            }
+            if dep.link.is_none() {
+                dep.link = ws_dep.link;
+            }
+            if dep.unity.is_none() {
+                dep.unity = ws_dep.unity.clone();
+            }
+            if dep.public && dep.is_unlinked() {
+                bail!(
+                    "{}: dependency '{key}': public = true cannot be combined with link = false",
+                    manifest_path.display()
+                );
+            }
+        } else {
+            bail!(
+                "{}: workspace dependency '{key}' not found in workspace members or [workspace.dependencies]",
+                manifest_path.display()
+            );
+        }
+        dep.workspace = false;
+    }
+    Ok(())
+}
+
 /// Reads every manifest reachable from `roots`, one dependency level at a time, each level in parallel.
 /// Versions listed in a root manifest override what other packages ask for; conflicting root pins error.
 fn read_manifests(
     roots: &[PathBuf],
     has_root_package: bool,
     resolver: &mut registry::Resolver,
+    ws_cache: &mut crate::workspace::WorkspaceCache,
+    raw_texts: &mut util::Map<PathBuf, Arc<str>>,
     os: Os,
-) -> Result<(HashMap<PathBuf, Manifest>, Links)> {
+) -> Result<(HashMap<PathBuf, Manifest>, Links, bool)> {
     let mut all = HashMap::new();
     let mut links = Links::new();
     let mut wanted: HashMap<PathBuf, Wanted> = HashMap::new();
     let mut pins: HashMap<String, (String, String)> = HashMap::new();
     let mut seen: HashSet<PathBuf> = roots.iter().cloned().collect();
+    let root_set: util::Set<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    let mut any_target_deps = false;
     let mut level: Vec<(PathBuf, PathBuf)> = roots
         .iter()
         .map(|root| (root.clone(), root.join("nomake.toml")))
         .collect();
     while !level.is_empty() {
         resolver.fetch_for_paths(&level)?;
-        let read = level
+        let cached: Vec<Option<Arc<str>>> = level
+            .iter()
+            .map(|(_, file)| raw_texts.get(file).cloned())
+            .collect();
+        let parsed = level
             .into_par_iter()
-            .map(|(dir, file)| -> Result<(PathBuf, Manifest)> {
-                if !track::is_file(&file) {
-                    bail!(
-                        "{} not found (run `nomake init` in {})",
-                        file.display(),
-                        dir.display()
-                    );
-                }
-                Ok((dir, Manifest::load_resolved(&file, os)?))
+            .zip(cached)
+            .map(|((dir, file), cached_text)| -> Result<(PathBuf, PathBuf, Option<Arc<str>>, Manifest, bool)> {
+                let (text, newly_read): (Arc<str>, Option<Arc<str>>) = match cached_text {
+                    Some(text) => (text, None),
+                    None => {
+                        if !track::is_file(&file) {
+                            bail!(
+                                "{} not found (run `nomake init` in {})",
+                                file.display(),
+                                dir.display()
+                            );
+                        }
+                        let arc: Arc<str> = Arc::from(track::read_to_string(&file)?);
+                        (arc.clone(), Some(arc))
+                    }
+                };
+                let (manifest, target_deps) =
+                    Manifest::from_str_resolved_with_target_deps(&text, &file, os)?;
+                Ok((dir, file, newly_read, manifest, target_deps))
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut read = Vec::with_capacity(parsed.len());
+        for (dir, file, newly_read, manifest, target_deps) in parsed {
+            if let Some(arc) = newly_read {
+                raw_texts.insert(file, arc);
+            }
+            any_target_deps |= target_deps;
+            read.push((dir, manifest));
+        }
+        for (dir, manifest) in &mut read {
+            resolve_workspace_deps(dir, manifest, ws_cache)?;
+        }
         level = Vec::new();
         // Every root's pins must be known and mutually compatible before any dependency is located.
         for (dir, manifest) in &read {
-            if roots.contains(dir) {
+            if root_set.contains(dir.as_path()) {
                 for (key, dep) in &manifest.dependencies {
                     let Some(req) = &dep.version else { continue };
                     match pins.get(key) {
@@ -366,7 +490,7 @@ fn read_manifests(
             }
         }
         for (dir, manifest) in read {
-            let from_root = roots.contains(&dir);
+            let from_root = root_set.contains(dir.as_path());
             for (key, dep) in &manifest.dependencies {
                 let (dep_dir, file) = locate(&dir, key, dep, &pins, resolver)?;
                 if seen.insert(dep_dir.clone()) {
@@ -417,7 +541,7 @@ fn read_manifests(
             manifest.build.unity = Some(unity);
         }
     }
-    Ok((all, links))
+    Ok((all, links, any_target_deps))
 }
 
 /// What one package's dependents ask for: features to switch on and how to link it.
@@ -436,8 +560,8 @@ struct Wanted {
 impl Wanted {
     fn add(&mut self, dependent: &str, dep: &Dependency, from_root: bool) {
         self.names.extend(dep.features.iter().cloned());
-        self.defaults |= dep.default_features;
-        if let Some(kind) = dep.link {
+        self.defaults |= dep.default_features();
+        if let Some(kind) = dep.link.and_then(DepLink::kind) {
             if from_root {
                 self.root_links.push((dependent.to_string(), kind));
             }
@@ -507,11 +631,16 @@ impl Loader<'_> {
         self.stack.push(dir.to_path_buf());
         let mut deps = Vec::new();
         let mut reexports = Vec::new();
+        let mut unlinked_deps = Vec::new();
         for (key, dep) in &manifest.dependencies {
             let dep_dir = self.links[&(dir.to_path_buf(), key.clone())].clone();
             let idx = self.load(&dep_dir)?;
             deps.push(idx);
-            if dep.public {
+            if dep.is_unlinked() {
+                if !unlinked_deps.contains(&idx) {
+                    unlinked_deps.push(idx);
+                }
+            } else if dep.public {
                 reexports.push(idx);
             }
         }
@@ -565,7 +694,6 @@ impl Loader<'_> {
             }
         }
 
-        let mut test_runtime_deps = Vec::new();
         for name in &manifest.test.runtime_deps {
             let Some(&dep) = deps.iter().find(|&&dep| {
                 self.pkgs[dep].name == *name
@@ -576,12 +704,14 @@ impl Loader<'_> {
                     manifest.package.name
                 );
             };
-            if !test_runtime_deps.contains(&dep) {
-                test_runtime_deps.push(dep);
+            if !unlinked_deps.contains(&dep) {
+                unlinked_deps.push(dep);
             }
         }
 
         let kind = manifest.package.kind();
+        let output_subdir =
+            effective_output_subdir(kind, manifest.build.output_subdir.as_deref());
         let idx = self.pkgs.len();
         self.cfgs.push(manifest.sources);
         self.pkgs.push(Pkg {
@@ -601,6 +731,7 @@ impl Loader<'_> {
             libs: manifest.build.libs,
             resources: resolve(&manifest.build.resources),
             subsystem: manifest.build.subsystem,
+            output_subdir,
             unity_explicit: manifest.build.unity.is_some(),
             unity: manifest
                 .build
@@ -611,7 +742,7 @@ impl Loader<'_> {
             deps,
             reexports,
             peers,
-            test_runtime_deps,
+            unlinked_deps,
             toolchain: manifest.toolchain,
             test_args: manifest.test.args,
         });
@@ -646,17 +777,16 @@ pub fn collect_headers(dir: &Path, recursive: bool, out: &mut BTreeSet<PathBuf>)
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') || name == "build" {
             continue;
         }
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             if recursive {
-                collect_headers(&path, true, out);
+                collect_headers(&entry.path(), true, out);
             }
-        } else if is_header(&path) {
-            out.insert(path);
+        } else if is_header(Path::new(&name)) {
+            out.insert(entry.path());
         }
     }
 }
@@ -689,18 +819,27 @@ fn walk(root: &Path, dir: &Path, exclude: &[String], out: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
         let top_deps = dir == root && name == "deps";
-        let excluded = exclude
-            .iter()
-            .any(|pattern| matches(pattern, &rel_str(root, &path)));
-        if name.starts_with('.') || name == "build" || top_deps || excluded {
+        if name.starts_with('.') || name == "build" || top_deps {
             continue;
         }
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_dir && !is_source(Path::new(&file_name)) {
+            continue;
+        }
+        let path = entry.path();
+        if !exclude.is_empty()
+            && exclude
+                .iter()
+                .any(|pattern| matches(pattern, &rel_str(root, &path)))
+        {
+            continue;
+        }
+        if is_dir {
             walk(root, &path, exclude, out);
-        } else if is_source(&path) {
+        } else {
             out.push(path);
         }
     }
@@ -868,6 +1007,123 @@ mod tests {
                 && err.contains("workspace member's nomake.toml"),
             "{err}"
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_deps_resolve_against_declaring_packages_own_workspace() {
+        let root = std::env::temp_dir().join(format!("nomake_ws_deps_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Standalone library workspace `ember` where `ember-refl` uses `{ workspace = true }`.
+        write(
+            &root,
+            "ember/nomake.toml",
+            "[workspace]\nmembers = [\"ember\", \"ember-refl\"]\n",
+        );
+        write(
+            &root,
+            "ember/ember/nomake.toml",
+            "[package]\nname = \"ember\"\ntype = \"static\"\n",
+        );
+        write(&root, "ember/ember/src/e.cpp", "int e() { return 1; }\n");
+        write(
+            &root,
+            "ember/ember-refl/nomake.toml",
+            "[package]\nname = \"ember-refl\"\ntype = \"static\"\n\
+             [dependencies]\nember = { workspace = true, public = true }\n",
+        );
+        write(&root, "ember/ember-refl/src/r.cpp", "int r() { return 2; }\n");
+
+        // Consumer workspace `app_ws` referencing `ember` via `[workspace.dependencies]`.
+        write(
+            &root,
+            "app_ws/nomake.toml",
+            "[workspace]\nmembers = [\"lib\", \"app\", \"plugin\"]\n\
+             [workspace.dependencies]\n\
+             ember-refl = { path = \"../ember/ember-refl\" }\n",
+        );
+        write(
+            &root,
+            "app_ws/lib/nomake.toml",
+            "[package]\nname = \"lib\"\ntype = \"static\"\n\
+             [dependencies]\nember-refl = { workspace = true, public = true }\n",
+        );
+        write(&root, "app_ws/lib/src/l.cpp", "int l() { return 3; }\n");
+        write(
+            &root,
+            "app_ws/plugin/nomake.toml",
+            "[package]\nname = \"plugin\"\ntype = \"shared\"\n\
+             [build]\noutput_subdir = \"plugins\"\n\
+             [dependencies]\nlib = { workspace = true }\n",
+        );
+        write(&root, "app_ws/plugin/src/p.cpp", "int p() { return 4; }\n");
+        write(
+            &root,
+            "app_ws/app/nomake.toml",
+            "[package]\nname = \"app\"\n\
+             [dependencies]\n\
+             lib = { workspace = true }\n\
+             plugin = { workspace = true, link = false }\n",
+        );
+        write(&root, "app_ws/app/src/main.cpp", "int main() { return 0; }\n");
+
+        let app_dir = absolute(&root.join("app_ws/app"));
+        let all = [
+            absolute(&root.join("app_ws/lib")),
+            app_dir.clone(),
+            absolute(&root.join("app_ws/plugin")),
+        ];
+        let ws = load_project(&root.join("app_ws"), &all, &[app_dir], false, None, Os::host())
+            .unwrap();
+        let app = ws.pkgs.iter().find(|p| p.name == "app").unwrap();
+        let plugin = ws.pkgs.iter().find(|p| p.name == "plugin").unwrap();
+        let plugin_idx = ws.pkgs.iter().position(|p| p.name == "plugin").unwrap();
+        assert_eq!(plugin.output_subdir.as_deref(), Some("plugins"));
+        assert_eq!(app.unlinked_deps, vec![plugin_idx]);
+        assert!(ws.pkgs.iter().any(|p| p.name == "ember"));
+        assert!(ws.pkgs.iter().any(|p| p.name == "ember-refl"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn target_deps_flag_scans_other_oses_only_when_needed() {
+        let root = std::env::temp_dir().join(format!("nomake_target_skip_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // No `[target.*.dependencies]` -> only target OS is read cleanly.
+        write(
+            &root,
+            "plain/nomake.toml",
+            "[package]\nname = \"plain\"\n[target.linux.build]\ndefines = [\"LINUX=1\"]\n",
+        );
+        write(&root, "plain/src/main.c", "int main(void) { return 0; }\n");
+        let plain_dir = absolute(&root.join("plain"));
+        let plain_roots = [plain_dir.clone()];
+        let ws = load_project(&plain_dir, &plain_roots, &plain_roots, true, None, Os::Windows)
+            .unwrap();
+        assert_eq!(ws.pkgs[0].name, "plain");
+
+        // `[target.linux.dependencies]` present -> other OS passes still run on Windows and catch missing dep.
+        write(
+            &root,
+            "with_target/nomake.toml",
+            "[package]\nname = \"with_target\"\n[target.linux.dependencies]\nmissing = { path = \"missing\" }\n",
+        );
+        write(
+            &root,
+            "with_target/src/main.c",
+            "int main(void) { return 0; }\n",
+        );
+        let wt_dir = absolute(&root.join("with_target"));
+        let wt_roots = [wt_dir.clone()];
+        let err = load_project(&wt_dir, &wt_roots, &wt_roots, true, None, Os::Windows)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("missing"), "{err}");
 
         fs::remove_dir_all(root).unwrap();
     }

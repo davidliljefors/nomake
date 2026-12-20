@@ -106,6 +106,7 @@ fn add(project: &Project, cwd: &Path, packages: &[String], spec: &str) -> Result
         key: name.into(),
         path: String::new(),
         version: Some(requirement.clone()),
+        workspace: false,
         on: true,
         configured: true,
         public: false,
