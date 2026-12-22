@@ -246,8 +246,13 @@ pub(super) fn which(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     if direct.components().count() > 1 {
         return crate::track::is_file(direct).then(|| direct.to_path_buf());
     }
+    let exts: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".bat"]
+    } else {
+        &[""]
+    };
     for dir in std::env::split_paths(path_var) {
-        for ext in ["", ".exe", ".bat"] {
+        for ext in exts {
             let candidate = dir.join(format!("{name}{ext}"));
             if crate::track::is_file(&candidate) {
                 return Some(candidate);
@@ -939,7 +944,16 @@ impl Toolchain {
                 args.push("/end-lib".into());
             }
         }
+        let group_libs = self.linker.is_none()
+            && matches!(self.os, Os::Linux | Os::Unix)
+            && spec.libs.len() > 1;
+        if group_libs {
+            args.push("-Wl,--start-group".into());
+        }
         args.extend(spec.libs.iter().map(|lib| path_string(lib)));
+        if group_libs {
+            args.push("-Wl,--end-group".into());
+        }
         args.extend(spec.sys_libs.iter().map(|name| (dialect.sys_lib)(name)));
         if spec.crt == Crt::Static
             && spec.kind.is_program()
