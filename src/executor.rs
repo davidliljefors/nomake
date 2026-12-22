@@ -201,6 +201,7 @@ pub fn run(
     jobs: usize,
     verbose: bool,
     debug: Debug,
+    allow_eject: bool,
 ) -> Result<Summary> {
     let Debug {
         explain,
@@ -247,7 +248,7 @@ pub fn run(
                     pkg,
                     max_standalone,
                     members,
-                }) if *max_standalone > 0 => {
+                }) if allow_eject && *max_standalone > 0 => {
                     if let Some(entry) = entries.get(&outs[idx][0]) {
                         for (member, &member_id) in members.iter().zip(&unity_members[idx]) {
                             if stats.stamp(member_id) > entry.inputs

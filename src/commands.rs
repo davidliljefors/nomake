@@ -416,7 +416,7 @@ fn execute_ws(
     if let (Some(key), Some(deps)) = (key, &tracked_deps) {
         plan_cache::save(&dir, key, fast_key, deps, &plan);
     }
-    match run_plan(plan, state, opts, start, &dir, &mut unity)? {
+    match run_plan(plan, state, opts, start, &dir, &mut unity, true)? {
         RunOutcome::Done(built) => {
             std::thread::spawn(move || drop(ws));
             Ok(built)
@@ -438,7 +438,7 @@ fn execute_ws(
                 plan_cache::save(&dir, new_key, new_fast_key, deps, &plan);
             }
             std::thread::spawn(move || drop(ws));
-            match run_plan(plan, state, opts, start, &dir, &mut unity)? {
+            match run_plan(plan, state, opts, start, &dir, &mut unity, false)? {
                 RunOutcome::Done(built) => Ok(built),
                 RunOutcome::Ejected(_, state) => {
                     drop(state);
@@ -456,11 +456,19 @@ fn run_plan(
     start: Instant,
     dir: &Path,
     unity: &mut UnityState,
+    allow_eject: bool,
 ) -> Result<RunOutcome> {
     let jobs = opts
         .jobs
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| count.get()));
-    let summary = executor::run(&plan.graph, &state, jobs, opts.verbose, opts.debug)?;
+    let summary = executor::run(
+        &plan.graph,
+        &state,
+        jobs,
+        opts.verbose,
+        opts.debug,
+        allow_eject,
+    )?;
     if !summary.ejected.is_empty() {
         let count: usize = summary.ejected.iter().map(|e| e.files.len()).sum();
         if opts.verbose || opts.debug.explain {
@@ -525,7 +533,7 @@ pub fn try_fast_build(
     {
         return Ok(None);
     }
-    match run_plan(plan, state, opts, start, &dir, &mut unity)? {
+    match run_plan(plan, state, opts, start, &dir, &mut unity, true)? {
         RunOutcome::Done(built) => Ok(Some(built)),
         RunOutcome::Ejected(edits, returned_state) => {
             apply_unity_edits(&dir, &mut unity, &edits, true);
@@ -565,7 +573,7 @@ fn build_roots_with_fast_inputs(
             if !current && active_is_full {
                 compdb::refresh(&plan.graph, &stamp)?;
             }
-            match run_plan(plan, state, opts, start, &dir, &mut unity)? {
+            match run_plan(plan, state, opts, start, &dir, &mut unity, true)? {
                 RunOutcome::Done(built) => return Ok(built),
                 RunOutcome::Ejected(edits, returned_state) => {
                     apply_unity_edits(&dir, &mut unity, &edits, true);
